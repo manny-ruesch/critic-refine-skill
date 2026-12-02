@@ -5,6 +5,7 @@
 [![Version](https://img.shields.io/badge/version-2.0.0-amber.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-stone.svg)](LICENSE)
 [![Agents](https://img.shields.io/badge/Agents-Hermes%20%7C%20Claude%20Code%20%7C%20Cursor%20%7C%20OpenCode-bronze.svg)](SKILL.md)
+[![CI](https://github.com/manny-ruesch/critic-refine-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/manny-ruesch/critic-refine-skill/actions/workflows/ci.yml)
 
 ![Critic-Refine Three-Tier Tribunal](cover.png)
 
