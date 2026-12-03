@@ -1,6 +1,6 @@
 # Critic-Refine Skill (v2.1.0)
 
-> **Stop trusting the first LLM draft.** `critic-refine` is an adversarial 3-tier verification skill for autonomous coding agents (**Hermes Agent**, **Claude Code**, **Cursor**, and **OpenCode**) that forces your agent to act as a **Generator**, a **Polymorphic Critic**, and an **Arbitrating Judge** before emitting production code.
+> **Stop coding agents from shipping silent TOCTOU races, `alg: none`/SSRF bypasses, or fabricated `"I ran mypy/tests"` claims.** `critic-refine` runs **Claude Code**, **Cursor**, **Hermes Agent**, and **OpenCode** through a 3-tier **Generator -> Polymorphic Critic -> Judge** loop backed by a deductive confidence rubric and an observed-stdout verification gate.
 
 [![Version](https://img.shields.io/badge/version-2.1.0-amber.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-stone.svg)](LICENSE)
@@ -8,6 +8,8 @@
 [![CI](https://github.com/manny-ruesch/critic-refine-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/manny-ruesch/critic-refine-skill/actions/workflows/ci.yml)
 
 ![Critic-Refine v2.1.0 Isometric Architecture Schema](cover.png)
+
+**Zero-dependency & empirically benchmarked:** A single canonical 84-line [`SKILL.md`](SKILL.md) syncs deterministically into agent adapters via [`scripts/build_adapters.py`](scripts/build_adapters.py) ([CI-verified](.github/workflows/ci.yml) on Linux and Windows, Python 3.10 & 3.12). Inspect the [11 before/after exploit tests](examples/) and the [168-run live A/B/C benchmark](benchmarks/REPORT.md) — including the honest finding that API-only lite models without shell tools regress (`20.5%–30.8%` vs baseline on `gemini-3.5-flash-lite`), confirming why tool-grounded verification matters.
 
 ---
 
