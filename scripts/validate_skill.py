@@ -32,14 +32,14 @@ from build_adapters import (  # noqa: E402
 README_PATH = ROOT_DIR / "README.md"
 CHANGELOG_PATH = ROOT_DIR / "CHANGELOG.md"
 
-MAX_SKILL_LINES = 180
+MAX_SKILL_LINES = 120
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 RAW_GH_PATH_RE = re.compile(
     r"https://raw\.githubusercontent\.com/manny-ruesch/critic-refine-skill/main/([A-Za-z0-9_./-]+)"
 )
 BACKTICK_REPO_PATH_RE = re.compile(
-    r"`((?:adapters|examples|scripts)/[A-Za-z0-9_./-]*)`"
+    r"`((?:adapters|benchmarks|examples|scripts)/[A-Za-z0-9_./-]*)`"
 )
 BACKTICK_ROOT_FILE_RE = re.compile(
     r"(?<![/~.])`((?:SKILL|README|CHANGELOG)\.md|LICENSE|cover\.png)`"
@@ -290,11 +290,26 @@ def _check_docs_and_versions(errors: list[str], expected_version: str | None) ->
 
 
 def _check_lf_line_endings(errors: list[str]) -> int:
-    """Ensure canonical Markdown, adapter, and script files contain zero CRLF bytes."""
+    """Ensure repo code, docs, adapters, benchmarks, and CI configs contain zero CRLF bytes."""
+    allowed_exts = {".py", ".md", ".jsonl", ".yml", ".mdc"}
     targets: list[Path] = [SKILL_PATH, README_PATH, CHANGELOG_PATH]
-    for folder in (ROOT_DIR / "adapters", ROOT_DIR / "scripts"):
+    for folder in (
+        ROOT_DIR / "scripts",
+        ROOT_DIR / "adapters",
+        ROOT_DIR / "examples",
+        ROOT_DIR / "benchmarks",
+        ROOT_DIR / ".github" / "workflows",
+    ):
         if folder.is_dir():
-            targets.extend(sorted(p for p in folder.rglob("*") if p.is_file()))
+            targets.extend(
+                sorted(
+                    p
+                    for p in folder.rglob("*")
+                    if p.is_file()
+                    and p.suffix in allowed_exts
+                    and "__pycache__" not in p.parts
+                )
+            )
 
     checked = 0
     for path in targets:

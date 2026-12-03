@@ -36,3 +36,6 @@ jobs:
 
       - name: Run before/after benchmark suite
         run: python -B -m unittest discover -s examples -p "test_*.py" -v
+
+      - name: Run offline benchmark harness & 14-task calibration suite
+        run: python -B -m unittest benchmarks/test_harness.py -v

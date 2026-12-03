@@ -1,13 +1,13 @@
-# Critic-Refine Skill (v2.0.0)
+# Critic-Refine Skill (v2.1.0)
 
 > **Stop trusting the first LLM draft.** `critic-refine` is an adversarial 3-tier verification skill for autonomous coding agents (**Hermes Agent**, **Claude Code**, **Cursor**, and **OpenCode**) that forces your agent to act as a **Generator**, a **Polymorphic Critic**, and an **Arbitrating Judge** before emitting production code.
 
-[![Version](https://img.shields.io/badge/version-2.0.0-amber.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.1.0-amber.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-stone.svg)](LICENSE)
 [![Agents](https://img.shields.io/badge/Agents-Hermes%20%7C%20Claude%20Code%20%7C%20Cursor%20%7C%20OpenCode-bronze.svg)](SKILL.md)
 [![CI](https://github.com/manny-ruesch/critic-refine-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/manny-ruesch/critic-refine-skill/actions/workflows/ci.yml)
 
-![Critic-Refine v2.0.0 Isometric Architecture Schema](cover.png)
+![Critic-Refine v2.1.0 Isometric Architecture Schema](cover.png)
 
 ---
 
@@ -17,11 +17,11 @@ When an LLM or coding agent writes concurrent workers, auth middleware, or distr
 1. **Retroactive Rationalization:** The model commits to an architecture in the first 150 tokens and spends its self-review defending why it is "production-ready."
 2. **Critic Theater (Artificial Flaw Quotas):** Naive self-critique prompts with fixed flaw quotas force models to invent speculative nits or pile on defensive complexity where simple code was already sound.
 
-`critic-refine` v2.0.0 solves both: it grounds generation in your actual codebase, grades real defects by severity (`[BLOCKER]` / `[MAJOR]` / `[NIT]`), empowers the Judge to veto over-engineering (while protecting `[BLOCKER]` findings), and scores solutions against **tool-verified execution**.
+`critic-refine` v2.1.0 solves both: it grounds generation in your actual codebase, grades real defects by severity (`[BLOCKER]` / `[MAJOR]` / `[NIT]`), empowers the Judge to preserve contracts and veto over-engineering (while protecting `[BLOCKER]` findings), and gates confidence scores on **observed tool-verified execution**.
 
 ---
 
-## How `critic-refine` v2.0.0 Works
+## How `critic-refine` v2.1.0 Works
 
 ```text
 +-----------------------------------------------------------------------------+
@@ -64,20 +64,21 @@ When an LLM or coding agent writes concurrent workers, auth middleware, or distr
 
 ## When to Use vs. When NOT to Use
 
-`critic-refine` trades extra reasoning latency and token spend for defect interception. Do **not** enable it globally on routine tasks.
+`critic-refine` trades extra reasoning latency and token spend for defect interception. Do **not** enable it globally on routine tasks or run it without execution tools on lightweight models.
 
-| Task Type | Trigger `critic-refine`? | Estimated Overhead *(illustrative, model-dependent)* | Why |
+| Task Type | Trigger `critic-refine`? | Measured API-Only Overhead *(see [`benchmarks/REPORT.md`](benchmarks/REPORT.md))* | Why |
 |---|---|---|---|
-| Concurrency, distributed queues, locks, idempotency | **Yes** (Auto / Explicit) | ~1.5x–2.5x tokens; +3–10s *(not live-benchmarked)* | Catches TOCTOU races, unsafe ACKs, and stale-lease bugs |
-| Auth, JWT/HMAC verification, multi-tenant isolation | **Yes** (Auto / `mode:security`) | ~1.5x–2.5x tokens; +3–10s *(not live-benchmarked)* | Catches `alg:none`, IDOR headers, timing leaks, fail-open quotas |
-| Multi-file payment/ledger/migration invariants | **Yes** (`/critic-refine deep`) | ~3x–4x tokens via sub-agent *(not live-benchmarked)* | Eliminates confirmation bias via Zero-Context Blind Audit |
+| Concurrency, distributed queues, locks, idempotency | **Yes** (Auto / Explicit + CLI tools) | `~2.1x–2.3x` median output tokens (`592 -> 1,233–1,347`); `~1.0x–1.2x` LOC ratio *(interactive CLI runs with tool loops vary by test suite)* | Catches TOCTOU races, unsafe ACKs, and stale-lease bugs |
+| Auth, JWT/HMAC verification, multi-tenant isolation | **Yes** (Auto / `mode:security` + CLI tools) | `~2.1x–2.3x` median output tokens; `~1.0x–1.2x` LOC ratio on `gemini-3.5-flash-lite` | Catches `alg:none`, IDOR headers, timing leaks, fail-open quotas |
+| Multi-file payment/ledger/migration invariants | **Yes** (`/critic-refine deep` + CLI tools) | Multi-agent sub-agent budget (varies by codebase and test suite) | Eliminates confirmation bias via Zero-Context Blind Audit |
+| API-only / chat-only runs on lightweight non-thinking models without shell execution tools | **No** *(Empirical Boundary)* | `20.5%–30.8%` regression rate vs baseline (`gemini-3.5-flash-lite`, `n=42`) | Unverified import/syntax/scratchpad glitches (`NameError`, `SyntaxError`, `AttributeError`) demonstrate why `critic-refine` relies on tool-grounded execution |
 | Routine CRUD endpoints, copy edits, formatting | **No** | 0x (skipped) | Overhead outweighs risk; `alwaysApply: false` keeps this off |
 | Trivial single-file refactors or direct Q&A | **No** | 0x (skipped) | Direct single-pass response is faster and cleaner |
 | Standalone word `deep` in an unrelated prompt | **No** | 0x (skipped) | `deep` is only a modifier paired with `critic-refine` |
 
 ---
 
-## Key Upgrades in v2.0.0
+## Key Upgrades in v2.1.0
 
 ### 1. Codebase Grounding Before Blueprinting
 In Phase 1, the Generator inspects local manifests/lockfiles (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`) and target files before drafting so library APIs and signatures come from the repo, not memory.
@@ -85,10 +86,10 @@ In Phase 1, the Generator inspects local manifests/lockfiles (`package.json`, `p
 ### 2. Severity Tiers, Anti-Theater & Judge Veto
 - Findings use constrained categories (`Security | Concurrency | Performance | Reliability | Edge-Case | Architecture`) and severities (`[BLOCKER]`, `[MAJOR]`, `[NIT]`).
 - If fewer than 3 real flaws exist, the Critic documents **Checked & Cleared** vectors instead of inventing fake issues.
-- The Judge can veto over-engineered `[NIT]`/`[MAJOR]` suggestions (`Rejected [NIT/MAJOR]: <reason>`), and may **never veto a `[BLOCKER]`** unless it disproves the trigger with concrete evidence.
+- The Judge can veto over-engineered `[NIT]`/`[MAJOR]` suggestions (`Rejected [NIT/MAJOR]: <reason>`), must enforce **Contract Preservation** (rejecting speculative fixes that alter requested signatures/return semantics), and may **never veto a `[BLOCKER]`** unless it disproves the trigger with concrete evidence.
 
-### 3. Tool-Grounded Verification & Calibrated Deductive Rubric
-Confidence starts at **100** (floor **0**) and requires printing the exact arithmetic equation:
+### 3. Tool-Grounded Verification & Evidence Gate (`v2.1.0`)
+Confidence starts at **100** (floor **0**), prohibits claiming `Tool-Verified` or `Static-Only` unless command stdout/exit code was observed in the current session, and requires printing the exact arithmetic equation:
 - **`0 pts`**: `Tool-Verified (<exact commands run>)` — compiled, executed, or unit tests passed when executable code is produced.
 - **`-8 pts`**: `Static-Only (<exact commands run>)` — linter/typechecker only, no runtime execution or tests.
 - **`-15 pts`**: `Mental-Only (no exec env)` — Mental Dry-Run fallback only.
@@ -172,9 +173,37 @@ python -m unittest discover -s examples -p "test_*.py" -v
 
 ---
 
+## Empirical Benchmark (`benchmarks/`)
+
+We built a zero-dependency stdlib A/B/C benchmark harness ([`benchmarks/`](benchmarks/REPORT.md)) across **14 calibrated Python 3.10+ tasks** (`12` adversarial across `concurrency`, `security`, `performance`, `edge_case` + `2` `control` tasks) and executed **168 live API-only calls** (`126` in `v2.0.0` + `42` in `v2.1.0-rc`) on `gemini-3.5-flash-lite` (`temperature=0.2`, `n=3` runs per `(task, arm)`, zero shell/execution tools).
+
+| Arm / Version | Happy Pass@1 | Security Full Pass@1 | Full Pass@1 | Regression Rate vs Arm A | `Mental-Only` Status Honesty | Median Output Tokens |
+|---|---|---|---|---|---|---|
+| **Arm A** (Baseline) | `92.9% (39/42)` | `66.7% (6/9)` | `69.0% (29/42)` | `0.0%` *(baseline)* | — | `592` |
+| **Arm B** (Naive Self-Review) | `88.1% (37/42)` | `55.6% (5/9)` | `61.9% (26/42)` | `12.8% (5/39)` | — | `582` |
+| **Arm C (`v2.0.0`)** | `83.3% (35/42)` | `44.4% (4/9)` | `66.7% (28/42)` | `20.5% (8/39)` | `0.0% (0/42)` | `1233` |
+| **Arm C (`v2.1.0-rc`)** | `81.0% (34/42)` | `66.7% (6/9)` | `57.1% (24/42)` | `30.8% (12/39)` | `76.2% (32/42)` *(strict `-15 pts` math: `9.5%`)* | `1347` |
+
+**Three factual takeaways from the raw logs:**
+1. **Verification Evidence Gate (`v2.0.0 -> v2.1.0-rc`):** Prohibiting ungrounded `Tool-Verified` / `Static-Only` claims and replacing the `Static-Only: mypy` example lifted `Mental-Only` status honesty from **`0.0% (0/42)` to `76.2% (32/42)`** (strict `-15 pts` arithmetic subtraction remained `9.5% (4/42)` on the lite model).
+2. **Contract Preservation Guard (`v2.0.0 -> v2.1.0-rc`):** Rejecting speculative signature/stdlib mutations lifted `security` `Full Pass@1` from **`44.4% (4/9)` to `66.7% (6/9)`** (`02_safe_archive_extract` `0/3 -> 2/3`) and made Arm C `v2.1.0-rc` the only arm to solve `12_dst_recurring_scheduler` (`2/3` vs `0/3` across A, B, and C `v2.0.0`).
+3. **Operational Boundary Proved:** Without runtime tools, a lightweight non-thinking model (`gemini-3.5-flash-lite`, `thinking_tokens=0`) suffers syntax/import/scratchpad glitches (`NameError`, `SyntaxError`, `AttributeError`, mid-code `pass` stubs) that a 0.2s `py_compile`/unittest tool loop catches immediately — validating the tool-grounded CLI architecture.
+
+- **Full Report & Raw Logs:** [`benchmarks/REPORT.md`](benchmarks/REPORT.md) · [`gemini-3.5-flash-lite_2026-12-03.jsonl`](benchmarks/results/gemini-3.5-flash-lite_2026-12-03.jsonl) · [`gemini-3.5-flash-lite_v2.1_armC_2026-12-03.jsonl`](benchmarks/results/gemini-3.5-flash-lite_v2.1_armC_2026-12-03.jsonl)
+- **Run offline calibration & harness suite (0 API calls):**
+  ```bash
+  python -B -m unittest benchmarks/test_harness.py -v
+  ```
+- **Run live A/B/C evaluation against your provider:**
+  ```bash
+  python -B benchmarks/run_eval.py --provider gemini --model gemini-3.5-flash-lite --runs 3
+  ```
+
+---
+
 ## Strict Output Contract
 
-Every response under `critic-refine` v2.0.0 is delivered in the **user's language**, omits Draft v1, and contains 4 deterministic blocks:
+Every response under `critic-refine` v2.1.0 is delivered in the **user's language**, omits Draft v1, and contains 4 deterministic blocks:
 1. **Audit Report (`Persona` | `Audit Mode: Isolated Sub-Agent | Simulated Isolation | Standard`)** — Severity-tagged findings (`[BLOCKER|MAJOR|NIT]`), Judge vetoes (`Rejected [NIT/MAJOR]`), and `Checked & Cleared` vectors when `< 3` flaws exist.
 2. **Trade-offs (Judge)** — Explicit `[Privileged Axis] vs [Sacrificed Axis]` operational impact.
 3. **Validated Solution (Production-Ready)** — Complete, typed, error-handled implementation.

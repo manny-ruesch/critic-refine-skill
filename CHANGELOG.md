@@ -5,6 +5,20 @@ All notable changes to `critic-refine-skill` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-03
+
+### Added
+- **Empirical A/B/C Benchmark Harness (`benchmarks/`):** 100% Python 3.10+ stdlib harness featuring an isolated `TemporaryDirectory` subprocess sandbox ([`benchmarks/sandbox.py`](benchmarks/sandbox.py)), multi-provider REST clients (`mock`, `gemini`, `anthropic`, `openai`) with exponential backoff and secret scrubbing ([`benchmarks/providers.py`](benchmarks/providers.py)), 14 calibrated tasks (`12` adversarial across `concurrency`, `security`, `performance`, `edge_case` + `2` `control` tasks), offline calibration tests (`benchmarks/test_harness.py`), and a `168`-call live evaluation dataset and report (`benchmarks/REPORT.md`, `benchmarks/results/gemini-3.5-flash-lite_2026-12-03.jsonl`, `benchmarks/results/gemini-3.5-flash-lite_v2.1_armC_2026-12-03.jsonl`).
+
+### Changed
+- **Verification Evidence Gate (`SKILL.md` & Adapters):** Prohibited claiming `Tool-Verified` or `Static-Only` unless an actual tool/shell command was invoked and its stdout/exit code was observed in the current session, and replaced the Block 4 `Static-Only: mypy` anchor example with a `Mental-Only (no exec env)` equation (lifting `Mental-Only` status honesty from `0.0%` to `76.2%` on `gemini-3.5-flash-lite`).
+- **Contract Preservation Guard & Pre-Emission Check (`SKILL.md` & Adapters):** Required the Judge to reject Critic fixes that mutate requested public signatures/return semantics or break valid stdlib inputs via speculative checks, plus explicit line-by-line mental checks of imports, type-specific attributes, and return annotations in `Mental-Only` mode.
+- **Empirical Documentation (`README.md`):** Updated overhead guidance with measured API-only numbers, added an explicit empirical boundary under *When NOT to Use*, and published the full 4-arm comparison table and raw result links.
+
+### Hardened
+- **Validator (`scripts/validate_skill.py`):** Tightened `MAX_SKILL_LINES` from `180` to `120`, extended LF line-ending verification across `scripts/`, `adapters/`, `examples/`, `benchmarks/`, `.github/workflows/`, and root docs, and extended README local path checks to cover `benchmarks/...` paths.
+- **CI Pipeline (`.github/workflows/ci.yml`):** Added `python -B -m unittest benchmarks/test_harness.py -v` to the matrix test workflow (`ubuntu-latest` / `windows-latest`, Python `3.10` / `3.12`).
+
 ## [2.0.0] - 2026-12-02
 
 ### Added

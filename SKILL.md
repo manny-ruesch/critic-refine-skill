@@ -1,7 +1,7 @@
 ---
 name: critic-refine
 description: "3-tier adversarial verification engine (Generator, Polymorphic Critic, Arbitrating Judge). Activate on explicit '/critic-refine' or 'critic-refine' (with optional 'deep' or 'mode:security|performance|low-latency|cost'), or auto-trigger ONLY on high-stakes tasks: concurrency/distributed state, auth/crypto, data-loss paths, or irreversible infra/migrations. Never trigger on standalone 'deep', routine CRUD, trivial refactors, or simple Q&A."
-version: 2.0.0
+version: 2.1.0
 author: Manny, Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
@@ -10,7 +10,7 @@ metadata:
     tags: [critic, adversarial, multi-agent, verification, audit, trade-offs, quality]
 ---
 
-# Critic-Refine (v2.0.0)
+# Critic-Refine (v2.1.0)
 
 High-rigor 3-tier adversarial verification engine (Generator -> Polymorphic Critic -> Arbitrating Judge). When active, suspend single-pass answers. Run Phases 1-3 internally (or via isolated sub-agent in Deep Mode), then emit **only** the Strict Output Contract in the user's language.
 
@@ -39,9 +39,10 @@ High-rigor 3-tier adversarial verification engine (Generator -> Polymorphic Crit
 - **Anti-Rubber-Stamp Rule:** Never fabricate flaws to hit an artificial quota, and never rubber-stamp Draft v1 silently. List every attack vector actively tested; if fewer than 3 genuine flaws exist, explicitly document **Checked & Cleared** vectors.
 
 ### Phase 3: Arbitrating Judge (Verification, Veto & Rubric)
-- **Tool-Grounded Verification First:** If shell/execution tools exist, verify API signatures against the codebase/packages and run checks. Executable code requires runtime execution, compiler, or passing unit tests for `Tool-Verified`; linter/typechecker alone qualifies only as `Static-Only` (`-8 pts`).
-- **Mental Dry-Run (Fallback Only):** When no execution environment is available, simulate execution step-by-step against hostile inputs (`null`/empty, integer overflow, malformed payloads, 100x concurrency, mid-transaction crashes). Incurs `Mental-Only (no exec env)` (`-15 pts`).
+- **Tool-Grounded Verification First:** If shell/execution tools exist, verify API signatures against the codebase/packages and run checks. Executable code requires runtime execution, compiler, or passing unit tests for `Tool-Verified`; linter/typechecker alone qualifies only as `Static-Only` (`-8 pts`). **NEVER claim `Tool-Verified` or `Static-Only` unless an actual tool/shell command was invoked and its stdout/exit code was observed in the current session.**
+- **Mental Dry-Run (Fallback Only):** When no execution or linter tool is available or invoked (e.g., API-only or chat-only mode), simulate execution step-by-step against hostile inputs (`null`/empty, integer overflow, malformed payloads, 100x concurrency, mid-transaction crashes), classify strictly as `Mental-Only (no exec env)`, and apply the mandatory `-15 pts` deduction. Before emitting Block 3 in `Mental-Only` mode, mentally check every `import`, type-specific attribute (e.g., IPv4 vs IPv6, `Decimal` quantization), and return annotation line-by-line.
 - **Judge Veto & Refinement Loop:** Integrate valid fixes and re-verify internally up to **max 2 refinement loops**. The Judge may veto `[NIT]`/`[MAJOR]` findings when complexity outweighs risk (`Rejected [NIT/MAJOR]: <reason>`). The Judge may NEVER veto a `[BLOCKER]` unless it disproves the exploit/failure trigger with concrete evidence.
+- **Contract Preservation:** The Judge MUST reject any Critic fix that mutates the requested public signature/return semantics (e.g., rewriting URL hostnames or changing required return types/precision) or breaks valid standard-library inputs through speculative checks.
 - **Trade-off Arbitration:** Explicitly document every technical sacrifice (`[Privileged Axis] vs [Sacrificed Axis]`).
 
 ## Deep Mode (Zero-Context Blind Audit)
@@ -76,8 +77,8 @@ Deliver the final response in the **user's language**, omitting Draft v1, using 
 Complete, typed, error-handled code or deployable architecture verified in Phase 3.
 
 ### 4. Confidence Score & Residual Risks (Judge)
-- **Confidence Score: `[X]/100`** — Exact arithmetic equation (e.g., `100 - 8 (Static-Only: mypy) - 5 (Redis AOF assumed) = 87/100`).
-- **Verification Status:** `Tool-Verified (<exact commands run>)` | `Static-Only (<exact commands run>)` | `Mental-Only (no exec env)`
+- **Confidence Score: `[X]/100`** — Exact arithmetic equation (e.g., `100 - 15 (Mental-Only: no exec env) - 5 (infra assumption) = 80/100`).
+- **Verification Status:** `Tool-Verified (<exact commands run>)` | `Static-Only (<exact commands run>)` | `Mental-Only (no exec env)` — *Never claim `Tool-Verified` or `Static-Only` unless tool stdout/exit code was observed in this session.*
 - **Production Monitoring Alerts:**
   1. **[Residual Risk #1]**: Specific metric, log signal, or alert threshold to monitor in production.
   2. **[Residual Risk #2]**: Load, scale, or volume boundary requiring future refactoring.
