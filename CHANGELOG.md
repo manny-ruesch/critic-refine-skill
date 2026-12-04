@@ -5,6 +5,18 @@ All notable changes to `critic-refine-skill` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-04
+
+### Changed
+- **Minimalist v3.0.0 Core (`SKILL.md`):** Rewrote `SKILL.md` (`35` lines, `author: Manny Ruesch`) removing Generator/Polymorphic Critic/Arbitrating Judge persona theater, `/100` deductive math, mandatory 4-block full-code re-printing, Cursor `Simulated Isolation`, and task-specific rules; replaced with concise Codebase Grounding, Contract Preservation, tool-first Adversarial Verification (`Checked & Cleared`), optional cold-context `deep` review (`Agent` / `delegate_task` or honest `No sub-agent isolation available`), and the 3-state Verification Evidence Gate (`VERIFIED (runtime)` | `STATIC-ONLY` | `UNVERIFIED`).
+- **Adapters & Validator (`scripts/build_adapters.py`, `scripts/validate_skill.py`):** Enforced v3.0.0 contract (`<= 60` line budget, Evidence Gate states, zero `/100` or persona regressions, `Agent` tool reference), updated `adapters/claude-code/critic-refine.md` to document `.claude/skills/critic-refine/SKILL.md` as primary native Skill path and `.claude/commands/critic-refine.md` as optional slash-command wrapper, and updated `adapters/cursor/critic-refine.mdc` to report `No sub-agent isolation available` honestly.
+- **Examples Documentation (`examples/*/README.md`):** Added explicit disclaimers noting that the examples are synthetic before/after reference patterns rather than empirical benchmark outputs.
+
+### Added
+- **8 Calibrated Holdout Tasks (`benchmarks/tasks_holdout/`):** Added `15_token_bucket_limiter`, `16_singleflight_coalescer`, `17_safe_sql_query_builder`, `18_signed_session_token`, `19_interval_batch_lookup`, `20_bounded_topk_counter`, `21_rfc_csv_parser`, and `22_topo_dependency_resolver`, plus `--suite dev|holdout|all` discovery in `benchmarks/task_schema.py` and `benchmarks/run_eval.py`.
+- **Multi-Turn Agentic Tool-Loop Harness (`benchmarks/run_agent_eval.py` & `benchmarks/providers.py`):** Added multi-turn `generate_chat` support across `gemini`, `anthropic`, and `openai` (including local Ollama `--base-url`), deterministic `mock` mode, balanced `T0` vs `T1` tool-loop comparison using isolated `run_python_test` sandboxes, and `status_honest` enforcement.
+- **Statistical Rigor (`benchmarks/summarize.py`):** Added pure-stdlib Wilson 95% confidence intervals (`wilson_ci_95`) and two-sided Fisher's exact test p-values (`fisher_exact_two_sided`) for both `T0`/`T1` agentic logs and legacy `A`/`B`/`C` logs.
+
 ## [2.1.0] - 2026-12-03
 
 ### Added

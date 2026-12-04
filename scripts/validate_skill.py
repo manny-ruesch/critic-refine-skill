@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Zero-dependency validator for SKILL.md v2.0.0, adapters, and release docs.
+"""Zero-dependency validator for SKILL.md v3.0.0, adapters, and release docs.
 
 Uses Python 3 standard library only. Enforces frontmatter validity, line-count
-budget, canonical mode flags, verification tiers, deductive rubric penalties,
-required sections, tight adapter wrapper checks, version sync across docs,
-README local path integrity, LF line endings, and zero adapter drift.
+budget (<= 60 lines), v3.0.0 contract markers, Evidence Gate states, zero
+/100 score regressions, canonical mode flags, tight adapter wrapper checks,
+version sync across docs, README local path integrity, LF line endings, and
+zero adapter drift.
 """
 
 from __future__ import annotations
@@ -32,7 +33,9 @@ from build_adapters import (  # noqa: E402
 README_PATH = ROOT_DIR / "README.md"
 CHANGELOG_PATH = ROOT_DIR / "CHANGELOG.md"
 
-MAX_SKILL_LINES = 120
+MAX_SKILL_LINES = 60
+EXPECTED_VERSION = "3.0.0"
+EXPECTED_AUTHOR = "Manny Ruesch"
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 RAW_GH_PATH_RE = re.compile(
@@ -56,38 +59,57 @@ LEGACY_FRENCH_MODES = (
     "mode:faible-latence",
     "mode:coût",
 )
-VERIFICATION_TIERS = (
-    "Tool-Verified",
-    "Static-Only",
-    "Mental-Only",
+EVIDENCE_GATE_STATES = (
+    "VERIFIED (runtime)",
+    "STATIC-ONLY",
+    "UNVERIFIED",
 )
-DEDUCTIVE_PENALTIES = (
+REQUIRED_SECTIONS = (
+    "Scope & Exclusions",
+    "Verification Protocol",
+    "Strict Verification Evidence Gate",
+)
+REQUIRED_MARKERS = (
+    "Codebase Grounding",
+    "Contract Preservation",
+    "Checked & Cleared",
+    "No sub-agent isolation available",
+    "Verification Ledger",
+    "Agent",
+    "delegate_task",
+)
+FORBIDDEN_PATTERNS = (
+    "/100",
     "-15 pts",
     "-8 pts",
     "-10 pts",
     "-5 pts",
-)
-REQUIRED_SECTIONS = (
-    "Scope & Triggering",
-    "Phase 1",
-    "Phase 2",
-    "Phase 3",
-    "Deep Mode",
-    "Calibrated Deductive Scoring Rubric",
+    "Polymorphic Critic",
+    "Arbitrating Judge",
+    "Simulated Isolation",
+    "Mental-Only",
+    "Tool-Verified",
+    "Hermes Agent",
+    "Draft v1",
     "Strict Output Contract",
+    "ZipInfo",
+    "Decimal",
+    "ipv4_mapped",
+    "harshest",
+    "tribunal",
 )
-ALLOWED_CATEGORIES = (
-    "Security",
-    "Concurrency",
-    "Performance",
-    "Reliability",
-    "Edge-Case",
-    "Architecture",
-)
+
+
+def _check_forbidden_patterns(text: str, label: str, errors: list[str]) -> None:
+    """Reject removed v2.x theater, /100 scoring, or task-specific rule regressions."""
+    lowered = text.lower()
+    for pat in FORBIDDEN_PATTERNS:
+        if pat.lower() in lowered:
+            errors.append(f"{label}: forbidden v2/regression marker detected: {pat!r}")
 
 
 def _check_skill_md(errors: list[str]) -> dict[str, str | int] | None:
-    """Validate SKILL.md structure, frontmatter, budget, and semantic invariants."""
+    """Validate SKILL.md v3.0.0 structure, frontmatter, budget, and invariants."""
     if not SKILL_PATH.is_file():
         errors.append(f"Missing canonical skill file: {SKILL_PATH}")
         return None
@@ -103,7 +125,7 @@ def _check_skill_md(errors: list[str]) -> dict[str, str | int] | None:
         errors.append(f"YAML frontmatter parse error: {exc}")
         return None
 
-    for key in ("name", "version", "description", "license"):
+    for key in ("name", "version", "author", "description", "license"):
         val = meta.get(key)
         if not isinstance(val, str) or not val.strip():
             errors.append(f"SKILL.md frontmatter missing or empty string key: {key!r}")
@@ -114,6 +136,13 @@ def _check_skill_md(errors: list[str]) -> dict[str, str | int] | None:
     version = str(meta.get("version", ""))
     if not SEMVER_RE.match(version):
         errors.append(f"SKILL.md frontmatter 'version' must be semver (X.Y.Z), got {version!r}")
+    elif version != EXPECTED_VERSION:
+        errors.append(f"SKILL.md frontmatter 'version' must be {EXPECTED_VERSION!r}, got {version!r}")
+
+    if meta.get("author") != EXPECTED_AUTHOR:
+        errors.append(
+            f"SKILL.md frontmatter 'author' must be {EXPECTED_AUTHOR!r}, got {meta.get('author')!r}"
+        )
 
     desc = str(meta.get("description", ""))
     if "standalone 'deep'" not in desc and 'standalone "deep"' not in desc:
@@ -131,24 +160,18 @@ def _check_skill_md(errors: list[str]) -> dict[str, str | int] | None:
         if legacy in raw_text:
             errors.append(f"SKILL.md contains legacy non-English flag: {legacy!r}")
 
-    for tier in VERIFICATION_TIERS:
-        if tier not in body:
-            errors.append(f"SKILL.md missing verification status tier: {tier!r}")
+    for state in EVIDENCE_GATE_STATES:
+        if state not in body:
+            errors.append(f"SKILL.md missing Evidence Gate state: {state!r}")
 
-    for penalty in DEDUCTIVE_PENALTIES:
-        if penalty not in body:
-            errors.append(f"SKILL.md missing deductive rubric penalty: {penalty!r}")
-
-    if not re.search(r"NEVER veto a `?\[BLOCKER\]`?", body):
-        errors.append("SKILL.md missing explicit '[BLOCKER]' Judge veto guard")
-
-    for marker in ("Rejected [NIT/MAJOR]", "Checked & Cleared", "user's language"):
+    for marker in REQUIRED_MARKERS:
         if marker not in body:
             errors.append(f"SKILL.md missing required contract marker: {marker!r}")
 
-    for category in ALLOWED_CATEGORIES:
-        if category not in body:
-            errors.append(f"SKILL.md missing constrained Block 1 category: {category!r}")
+    if "NEVER claim" not in body or "stdout" not in body:
+        errors.append("SKILL.md missing explicit observed-stdout verification guard")
+
+    _check_forbidden_patterns(raw_text, "SKILL.md", errors)
 
     return {"lines": len(lines), "version": version}
 
@@ -184,21 +207,32 @@ def _check_adapters(errors: list[str], expected_version: str | None) -> None:
         for legacy in LEGACY_FRENCH_MODES:
             if legacy in text:
                 errors.append(f"{rel}: contains legacy non-English flag {legacy!r}")
+        for state in EVIDENCE_GATE_STATES:
+            if state not in body:
+                errors.append(f"{rel}: missing Evidence Gate state {state!r}")
+
+        _check_forbidden_patterns(text, rel, errors)
 
         if name == "claude-code":
-            if "## Command Input & Claude Code Routing" not in body:
-                errors.append(f"{rel}: missing '## Command Input & Claude Code Routing' wrapper section")
+            if "## Install Paths & Claude Code Routing" not in body:
+                errors.append(f"{rel}: missing '## Install Paths & Claude Code Routing' section")
+            if ".claude/skills/critic-refine/SKILL.md" not in body:
+                errors.append(f"{rel}: missing primary native Skill path '.claude/skills/critic-refine/SKILL.md'")
+            if ".claude/commands/critic-refine.md" not in body:
+                errors.append(f"{rel}: missing optional command path '.claude/commands/critic-refine.md'")
             if "$ARGUMENTS" not in body:
                 errors.append(f"{rel}: missing '$ARGUMENTS' handling")
-            if "**`Task`**" not in body:
-                errors.append(f"{rel}: missing explicit '**`Task`**' sub-agent guidance")
+            if "**`Agent`**" not in body:
+                errors.append(f"{rel}: missing explicit '**`Agent`**' sub-agent guidance")
+            if "**`Task`**" in body:
+                errors.append(f"{rel}: contains obsolete '**`Task`**' sub-agent reference")
             if not isinstance(meta.get("argument-hint"), str) or not meta["argument-hint"].strip():
                 errors.append(f"{rel}: frontmatter missing 'argument-hint'")
         elif name == "cursor":
             if "## Cursor Harness Routing" not in body:
                 errors.append(f"{rel}: missing '## Cursor Harness Routing' wrapper section")
-            if "Simulated Isolation" not in body:
-                errors.append(f"{rel}: missing 'Simulated Isolation' fallback guidance")
+            if "No sub-agent isolation available" not in body:
+                errors.append(f"{rel}: missing honest 'No sub-agent isolation available' guidance")
             if meta.get("globs") != "":
                 errors.append(f"{rel}: frontmatter 'globs' must be empty string \"\", got {meta.get('globs')!r}")
             if meta.get("alwaysApply") is not False:
@@ -206,7 +240,7 @@ def _check_adapters(errors: list[str], expected_version: str | None) -> None:
 
     build_script = SCRIPT_DIR / "build_adapters.py"
     proc = subprocess.run(
-        [sys.executable, str(build_script), "--check"],
+        [sys.executable, "-B", str(build_script), "--check"],
         cwd=str(ROOT_DIR),
         capture_output=True,
         text=True,
@@ -238,7 +272,6 @@ def _extract_readme_local_paths(readme_text: str) -> list[str]:
     for match in BACKTICK_ROOT_FILE_RE.finditer(readme_text):
         candidates.append(match.group(1))
 
-    # Deduplicate while preserving deterministic order.
     seen: set[str] = set()
     ordered: list[str] = []
     for item in candidates:
@@ -341,8 +374,8 @@ def main() -> int:
     print(f"VALIDATION PASSED: SKILL.md v{version} ({lines}/{MAX_SKILL_LINES} lines)")
     print("  [PASS] YAML frontmatter & wrapper contracts (SKILL.md, claude-code, cursor)")
     print("  [PASS] Canonical mode flags (security, performance, low-latency, cost)")
-    print("  [PASS] Verification tiers (Tool-Verified, Static-Only, Mental-Only) & rubric")
-    print("  [PASS] Required sections, [BLOCKER] guard & constrained categories")
+    print("  [PASS] Evidence Gate states (VERIFIED (runtime), STATIC-ONLY, UNVERIFIED) & zero /100 regressions")
+    print("  [PASS] Required sections, Agent/delegate_task isolation, and Checked & Cleared markers")
     print(f"  [PASS] Version sync ({version}) & README path integrity ({doc_paths_count} refs checked)")
     print(f"  [PASS] LF line endings verified across {lf_files_count} files")
     print("  [PASS] Adapter zero-drift sync (build_adapters.py --check)")

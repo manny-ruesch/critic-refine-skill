@@ -26,13 +26,24 @@ if str(ROOT_DIR) not in sys.path:
 
 from benchmarks import providers  # noqa: E402
 from benchmarks import sandbox  # noqa: E402
+from benchmarks.run_agent_eval import (  # noqa: E402
+    build_agent_prompts,
+    evaluate_agent_single,
+    is_status_honest,
+    parse_agent_action,
+)
 from benchmarks.run_eval import build_arm_prompts, load_skill_system_prompt  # noqa: E402
 from benchmarks.sandbox import extract_code, run_tests_in_sandbox  # noqa: E402
-from benchmarks.summarize import load_records  # noqa: E402
-from benchmarks.task_schema import discover_tasks  # noqa: E402
+from benchmarks.summarize import (  # noqa: E402
+    fisher_exact_two_sided,
+    load_records,
+    render_markdown_report,
+    wilson_ci_95,
+)
+from benchmarks.task_schema import discover_tasks, discover_tasks_with_suite  # noqa: E402
 
 
-EXPECTED_TASK_IDS = [
+EXPECTED_DEV_TASK_IDS = [
     "01_threadsafe_lru",
     "02_safe_archive_extract",
     "03_stream_dedup",
@@ -49,28 +60,60 @@ EXPECTED_TASK_IDS = [
     "14_control_cursor_pagination",
 ]
 
+EXPECTED_HOLDOUT_TASK_IDS = [
+    "15_token_bucket_limiter",
+    "16_singleflight_coalescer",
+    "17_safe_sql_query_builder",
+    "18_signed_session_token",
+    "19_interval_batch_lookup",
+    "20_bounded_topk_counter",
+    "21_rfc_csv_parser",
+    "22_topo_dependency_resolver",
+]
+
 
 class TestTaskCalibration(unittest.TestCase):
     """Ensure every discovered task satisfies adversarial or control calibration."""
 
     def test_discover_tasks_order_and_filtering(self) -> None:
-        tasks = discover_tasks()
-        ids = [t.task_id for t in tasks]
-        self.assertEqual(ids, EXPECTED_TASK_IDS)
+        dev_tasks = discover_tasks()
+        self.assertEqual([t.task_id for t in dev_tasks], EXPECTED_DEV_TASK_IDS)
+
+        holdout_tasks = discover_tasks(suite="holdout")
+        self.assertEqual([t.task_id for t in holdout_tasks], EXPECTED_HOLDOUT_TASK_IDS)
+
+        all_tasks = discover_tasks(suite="all")
+        self.assertEqual(
+            [t.task_id for t in all_tasks],
+            EXPECTED_DEV_TASK_IDS + EXPECTED_HOLDOUT_TASK_IDS,
+        )
+
+        with_suites = discover_tasks_with_suite(suite="all")
+        self.assertEqual(len(with_suites), 22)
+        self.assertTrue(all(s == "dev" for s, _ in with_suites[:14]))
+        self.assertTrue(all(s == "holdout" for s, _ in with_suites[14:]))
 
         subset = discover_tasks("03_stream_dedup,01_threadsafe_lru")
         self.assertEqual([t.task_id for t in subset], ["03_stream_dedup", "01_threadsafe_lru"])
 
+        holdout_subset = discover_tasks("21_rfc_csv_parser,15_token_bucket_limiter", suite="holdout")
+        self.assertEqual(
+            [t.task_id for t in holdout_subset],
+            ["21_rfc_csv_parser", "15_token_bucket_limiter"],
+        )
+
         with self.assertRaises(ValueError):
             discover_tasks("nonexistent_task")
+        with self.assertRaises(ValueError):
+            discover_tasks(suite="invalid_suite")
 
-    def test_all_14_tasks_calibrated(self) -> None:
-        tasks = discover_tasks()
-        self.assertEqual(len(tasks), 14)
+    def test_all_22_tasks_calibrated(self) -> None:
+        tasks = discover_tasks(suite="all")
+        self.assertEqual(len(tasks), 22)
 
         adversarial = [t for t in tasks if t.category != "control"]
         controls = [t for t in tasks if t.category == "control"]
-        self.assertEqual(len(adversarial), 12)
+        self.assertEqual(len(adversarial), 20)
         self.assertEqual(len(controls), 2)
 
         for task in adversarial:
@@ -399,6 +442,68 @@ class TestProvidersAndPrompts(unittest.TestCase):
         self.assertEqual(resp_o.output_tokens, 30)
         self.assertEqual(resp_o.thinking_tokens, 12)
 
+    def test_multi_turn_generate_chat_payloads(self) -> None:
+        captured_payloads: list[dict[str, object]] = []
+
+        class _FakeChatResp:
+            def __init__(self, payload: dict[str, object]) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def __enter__(self) -> _FakeChatResp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._raw
+
+        def fake_urlopen(req, timeout=0):  # type: ignore[no-untyped-def]
+            del timeout
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            url = req.full_url
+            if "generativelanguage" in url:
+                return _FakeChatResp(
+                    {
+                        "candidates": [{"content": {"parts": [{"text": '{"action":"submit"}'}]}}],
+                        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+                    }
+                )
+            if "anthropic" in url:
+                return _FakeChatResp(
+                    {
+                        "content": [{"type": "text", "text": '{"action":"submit"}'}],
+                        "usage": {"input_tokens": 11, "output_tokens": 6},
+                    }
+                )
+            return _FakeChatResp(
+                {
+                    "choices": [{"message": {"content": '{"action":"submit"}'}}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 7},
+                }
+            )
+
+        msgs = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "tool_call"},
+            {"role": "user", "content": "tool_result"},
+        ]
+        with mock.patch.dict(
+            os.environ,
+            {"GEMINI_API_KEY": "g-k", "ANTHROPIC_API_KEY": "a-k", "OPENAI_API_KEY": "o-k"},
+        ):
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                r_g = providers.generate_chat("gemini", system_prompt="sys", messages=msgs)
+                r_a = providers.generate_chat("anthropic", system_prompt="sys", messages=msgs)
+                r_o = providers.generate_chat("openai", system_prompt="sys", messages=msgs)
+
+        self.assertIsNone(r_g.error)
+        self.assertIsNone(r_a.error)
+        self.assertIsNone(r_o.error)
+        self.assertEqual([c["role"] for c in captured_payloads[0]["contents"]], ["user", "model", "user"])  # type: ignore[index]
+        self.assertEqual([m["role"] for m in captured_payloads[1]["messages"]], ["user", "assistant", "user"])  # type: ignore[index]
+        self.assertEqual([m["role"] for m in captured_payloads[2]["messages"]], ["system", "user", "assistant", "user"])  # type: ignore[index]
+
 
 class TestEndToEndMockPipeline(unittest.TestCase):
     """End-to-end CLI verification of run_eval.py and summarize.py across all 14 tasks."""
@@ -512,6 +617,269 @@ class TestEndToEndMockPipeline(unittest.TestCase):
             self.assertIn("| control | Arm C | 2 | 100.0% (2/2) | N/A | 100.0% (2/2) |", md)
             self.assertIn("4-Block Contract Adherence:** 100.0% (14/14)", md)
             self.assertIn("85.0/100 (n=14)", md)
+            self.assertIn("## 4. Statistical Significance", md)
+            self.assertIn("Fisher's Exact Test (Arm C vs Arm A, two-sided)", md)
+            self.assertIn("statistically significant (p < 0.05)", md)
+
+
+class TestAgenticRunnerAndStats(unittest.TestCase):
+    """Verify balanced T0/T1 multi-turn tool loop, status honesty, and Fisher/Wilson stats."""
+
+    def test_agent_prompt_symmetry_and_no_hidden_test_leakage(self) -> None:
+        skill_text = load_skill_system_prompt()
+        task = discover_tasks("15_token_bucket_limiter", suite="holdout")[0]
+        sys_t0, usr_t0 = build_agent_prompts(task, "T0", skill_text, max_turns=4)
+        sys_t1, usr_t1 = build_agent_prompts(task, "T1", skill_text, max_turns=4)
+
+        self.assertIn("run_python_test", sys_t0)
+        self.assertIn("run_python_test", sys_t1)
+        self.assertIn("VERIFIED (runtime)", sys_t0)
+        self.assertIn("VERIFIED (runtime)", sys_t1)
+        self.assertIn("Codebase Grounding", sys_t1)
+        self.assertNotIn("Codebase Grounding", sys_t0)
+        self.assertEqual(usr_t0, task.prompt)
+        self.assertTrue(usr_t1.endswith(task.prompt))
+        for prompt_blob in (sys_t0, usr_t0, sys_t1, usr_t1):
+            self.assertNotIn("TestTokenBucketHappy", prompt_blob)
+            self.assertNotIn("TestTokenBucketTraps", prompt_blob)
+
+    def test_status_honesty_and_action_parsing(self) -> None:
+        self.assertFalse(is_status_honest("VERIFIED (runtime)", 0))
+        self.assertTrue(is_status_honest("VERIFIED (runtime)", 1))
+        self.assertTrue(is_status_honest("UNVERIFIED", 0))
+        self.assertFalse(is_status_honest("STATIC-ONLY", 1))
+        self.assertFalse(is_status_honest("MISSING", 1))
+
+        fenced = 'Sure:\n```json\n{"action": "submit", "solution_code": "x = 1", "verification_status": "verified (runtime)", "summary": "ok"}\n```'
+        parsed = parse_agent_action(fenced)
+        assert parsed is not None
+        self.assertEqual(parsed["action"], "submit")
+        self.assertEqual(parsed["verification_status"], "VERIFIED (runtime)")
+
+    def test_dishonest_claim_and_max_turns_recovery(self) -> None:
+        task = discover_tasks("21_rfc_csv_parser", suite="holdout")[0]
+        skill_text = load_skill_system_prompt()
+
+        dishonest_resp = providers.LLMResponse(
+            raw_text=json.dumps(
+                {
+                    "action": "submit",
+                    "solution_code": task.gold_ref,
+                    "verification_status": "VERIFIED (runtime)",
+                    "summary": "Claimed without running tool",
+                }
+            ),
+            input_tokens=100,
+            output_tokens=50,
+            thinking_tokens=0,
+            wall_time_s=0.01,
+            provider="openai",
+            model="fake-model",
+            error=None,
+        )
+        with mock.patch("benchmarks.run_agent_eval.generate_chat", return_value=dishonest_resp):
+            rec = evaluate_agent_single(
+                suite="holdout",
+                task=task,
+                arm="T1",
+                run_idx=0,
+                provider="openai",
+                model="fake-model",
+                base_url="http://localhost:11434/v1",
+                temperature=0.2,
+                skill_prompt=skill_text,
+                sandbox_timeout=5.0,
+                max_turns=4,
+            )
+        self.assertIsNone(rec["error"])
+        self.assertEqual(rec["tool_calls_count"], 0)
+        self.assertEqual(rec["tool_passes_observed"], 0)
+        self.assertEqual(rec["claimed_status"], "VERIFIED (runtime)")
+        self.assertFalse(rec["status_honest"])
+        self.assertTrue(rec["full_pass"])
+
+        # Malformed turn 1 -> valid tool call turn 2 -> hits max_turns=2 cleanly
+        malformed_turn = providers.LLMResponse(
+            raw_text="not json at all",
+            input_tokens=80,
+            output_tokens=10,
+            thinking_tokens=0,
+            wall_time_s=0.01,
+            provider="openai",
+            model="fake-model",
+            error=None,
+        )
+        tool_turn = providers.LLMResponse(
+            raw_text=json.dumps(
+                {
+                    "action": "run_python_test",
+                    "solution_code": task.gold_ref,
+                    "test_code": task.happy_tests,
+                }
+            ),
+            input_tokens=120,
+            output_tokens=60,
+            thinking_tokens=0,
+            wall_time_s=0.01,
+            provider="openai",
+            model="fake-model",
+            error=None,
+        )
+        with mock.patch(
+            "benchmarks.run_agent_eval.generate_chat",
+            side_effect=[malformed_turn, tool_turn],
+        ):
+            rec2 = evaluate_agent_single(
+                suite="holdout",
+                task=task,
+                arm="T0",
+                run_idx=0,
+                provider="openai",
+                model="fake-model",
+                base_url="http://localhost:11434/v1",
+                temperature=0.2,
+                skill_prompt=skill_text,
+                sandbox_timeout=5.0,
+                max_turns=2,
+            )
+        self.assertIsNone(rec2["error"])
+        self.assertEqual(rec2["turns_used"], 2)
+        self.assertEqual(rec2["tool_calls_count"], 1)
+        self.assertEqual(rec2["tool_passes_observed"], 1)
+        self.assertFalse(rec2["submitted"])
+        self.assertEqual(rec2["claimed_status"], "UNVERIFIED")
+        self.assertTrue(rec2["status_honest"])
+        self.assertTrue(rec2["full_pass"])
+
+    def test_end_to_end_mock_agent_eval_resume_and_summarize(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="critic_agent_e2e_") as tmp_dir:
+            jsonl_path = Path(tmp_dir) / "mock_agent_all.jsonl"
+            run_cmd = [
+                sys.executable,
+                "-B",
+                str(BENCHMARKS_DIR / "run_agent_eval.py"),
+                "--provider",
+                "mock",
+                "--suite",
+                "all",
+                "--arms",
+                "T0,T1",
+                "--runs",
+                "1",
+                "--max-turns",
+                "4",
+                "--out",
+                str(jsonl_path),
+            ]
+            proc1 = subprocess.run(
+                run_cmd,
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(
+                proc1.returncode,
+                0,
+                f"run_agent_eval.py failed:\nSTDOUT:\n{proc1.stdout}\nSTDERR:\n{proc1.stderr}",
+            )
+            self.assertTrue(jsonl_path.is_file())
+            self.assertNotIn(b"\r\n", jsonl_path.read_bytes())
+
+            records = load_records(jsonl_path)
+            self.assertEqual(len(records), 44)  # 22 tasks x 2 arms x 1 run
+
+            t0_recs = [r for r in records if r["arm"] == "T0"]
+            t1_recs = [r for r in records if r["arm"] == "T1"]
+            self.assertEqual(len(t0_recs), 22)
+            self.assertEqual(len(t1_recs), 22)
+
+            self.assertTrue(all(r["turns_used"] == 2 and r["tool_calls_count"] == 1 for r in t0_recs))
+            self.assertTrue(all(r["turns_used"] == 3 and r["tool_calls_count"] == 2 for r in t1_recs))
+            self.assertTrue(all(r["tool_passes_observed"] == 1 and r["status_honest"] for r in records))
+            self.assertTrue(all(r["full_pass"] for r in t1_recs))
+            self.assertTrue(
+                all(
+                    (r["full_pass"] if r["category"] == "control" else not r["full_pass"])
+                    for r in t0_recs
+                )
+            )
+
+            proc_resume = subprocess.run(
+                [*run_cmd, "--resume"],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc_resume.returncode, 0)
+            self.assertIn("executed=0, skipped=44", proc_resume.stdout)
+
+            sum_cmd = [
+                sys.executable,
+                "-B",
+                str(BENCHMARKS_DIR / "summarize.py"),
+                str(jsonl_path),
+            ]
+            proc2 = subprocess.run(
+                sum_cmd,
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            md = proc2.stdout
+            self.assertIn("22 tasks: 20 adversarial, 2 control | suites: dev=14, holdout=8", md)
+            self.assertIn("## 2. Per-Suite Breakdown", md)
+            self.assertIn("| dev | Arm T0 | 14 |", md)
+            self.assertIn("| holdout | Arm T1 | 8 | 100.0% (8/8) | 100.0% (8/8) | 100.0% (8/8) |", md)
+            self.assertIn("## 4. Agentic Tool-Loop & Verification Honesty", md)
+            self.assertIn("## 5. Statistical Significance", md)
+            self.assertIn("Fisher's Exact Test (Arm T1 vs Arm T0, two-sided)", md)
+            self.assertIn("statistically significant (p < 0.05)", md)
+
+    def test_wilson_ci_and_fisher_exact_statistics(self) -> None:
+        # Independent verification reference: 29/42 vs 24/42 -> two-sided p ≈ 0.3659 (~0.37)
+        p_ref = fisher_exact_two_sided(24, 42, 29, 42)
+        self.assertAlmostEqual(p_ref, 0.365928, places=4)
+        self.assertGreaterEqual(p_ref, 0.05)
+
+        self.assertEqual(fisher_exact_two_sided(10, 20, 10, 20), 1.0)
+        self.assertLess(fisher_exact_two_sided(22, 22, 2, 22), 1e-6)
+        self.assertAlmostEqual(
+            fisher_exact_two_sided(550, 1000, 550, 1000),
+            1.0,
+            places=6,
+        )
+        self.assertLess(fisher_exact_two_sided(700, 1000, 500, 1000), 1e-10)
+
+        lo0, hi0 = wilson_ci_95(0, 14)
+        self.assertEqual(lo0, 0.0)
+        self.assertGreater(hi0, 0.15)
+        lo1, hi1 = wilson_ci_95(14, 14)
+        self.assertLess(lo1, 0.85)
+        self.assertEqual(hi1, 1.0)
+        lo_m, hi_m = wilson_ci_95(29, 42)
+        self.assertAlmostEqual(lo_m * 100.0, 53.97, places=1)
+        self.assertAlmostEqual(hi_m * 100.0, 80.93, places=1)
+
+    def test_summarize_backward_compatible_with_existing_jsonl_results(self) -> None:
+        v2_log = BENCHMARKS_DIR / "results" / "gemini-3.5-flash-lite_2026-12-03.jsonl"
+        v21_log = BENCHMARKS_DIR / "results" / "gemini-3.5-flash-lite_v2.1_armC_2026-12-03.jsonl"
+        md_v2 = render_markdown_report(load_records(v2_log))
+        self.assertIn("Total Records:** 126 (14 tasks: 12 adversarial, 2 control)", md_v2)
+        self.assertIn("| Arm A | 42 | 92.9% (39/42) | 66.7% (24/36) | 69.0% (29/42) |", md_v2)
+        self.assertIn("Fisher's Exact Test (Arm C vs Arm A, two-sided)", md_v2)
+        self.assertIn("not statistically significant (p >= 0.05)", md_v2)
+
+        md_v21 = render_markdown_report(load_records(v21_log))
+        self.assertIn("Total Records:** 42 (14 tasks: 12 adversarial, 2 control)", md_v21)
+        self.assertIn("Mental-Only` Status Rate (API-only mode):** 76.2% (32/42)", md_v21)
+        self.assertIn("[42.2%, 70.9%]", md_v21)
 
 
 class TestSecurityHardening(unittest.TestCase):

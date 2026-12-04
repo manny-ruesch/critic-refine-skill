@@ -1,5 +1,7 @@
 # Case Study 01: Crash-Safe Idempotent Webhook Worker (Redis Streams)
 
+> **Note:** Synthetic before/after reference pattern illustrating common failure modes and fixes (not an empirical LLM benchmark output).
+
 ## Prompt Used
 ```text
 /critic-refine Design an idempotent webhook ingestion worker in Python using Redis Streams that survives mid-batch crashes and concurrent worker retries without duplicate downstream side effects.

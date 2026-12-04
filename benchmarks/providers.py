@@ -340,10 +340,26 @@ def _call_mock(
     )
 
 
+def _normalize_chat_messages(messages: list[dict[str, str]] | tuple[dict[str, str], ...]) -> list[dict[str, str]]:
+    """Validate and normalize multi-turn chat messages."""
+    if not messages:
+        raise ValueError("messages must be non-empty")
+    normalized: list[dict[str, str]] = []
+    for msg in messages:
+        role = str(msg.get("role", "")).strip().lower()
+        content = msg.get("content")
+        if role not in ("user", "assistant"):
+            raise ValueError(f"Unsupported chat role {role!r}; expected 'user' or 'assistant'")
+        if not isinstance(content, str) or not content:
+            raise ValueError("Chat message 'content' must be a non-empty string")
+        normalized.append({"role": role, "content": content})
+    return normalized
+
+
 def _call_gemini(
     *,
     system_prompt: str,
-    user_prompt: str,
+    messages: list[dict[str, str]],
     model: str,
     temperature: float,
     base_url: str | None = None,
@@ -362,8 +378,15 @@ def _call_gemini(
         else "https://generativelanguage.googleapis.com/v1beta"
     )
     url = f"{resolved_base}/models/{safe_model}:generateContent"
+    contents = [
+        {
+            "role": "model" if msg["role"] == "assistant" else "user",
+            "parts": [{"text": msg["content"]}],
+        }
+        for msg in messages
+    ]
     payload: dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "contents": contents,
         "generationConfig": {"temperature": float(temperature)},
     }
     if system_prompt:
@@ -434,7 +457,7 @@ def _call_gemini(
 def _call_anthropic(
     *,
     system_prompt: str,
-    user_prompt: str,
+    messages: list[dict[str, str]],
     model: str,
     temperature: float,
     base_url: str | None = None,
@@ -460,7 +483,7 @@ def _call_anthropic(
         "model": safe_model,
         "max_tokens": 8192,
         "temperature": float(temperature),
-        "messages": [{"role": "user", "content": user_prompt}],
+        "messages": [{"role": msg["role"], "content": msg["content"]} for msg in messages],
     }
     if system_prompt:
         payload["system"] = system_prompt
@@ -528,7 +551,7 @@ def _call_anthropic(
 def _call_openai(
     *,
     system_prompt: str,
-    user_prompt: str,
+    messages: list[dict[str, str]],
     model: str,
     temperature: float,
     base_url: str | None,
@@ -548,14 +571,14 @@ def _call_openai(
     )
     url = f"{resolved_base}/chat/completions"
 
-    messages: list[dict[str, str]] = []
+    chat_messages: list[dict[str, str]] = []
     if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": user_prompt})
+        chat_messages.append({"role": "system", "content": system_prompt})
+    chat_messages.extend({"role": msg["role"], "content": msg["content"]} for msg in messages)
 
     payload: dict[str, Any] = {
         "model": safe_model,
-        "messages": messages,
+        "messages": chat_messages,
         "temperature": float(temperature),
     }
 
@@ -631,6 +654,57 @@ def _call_openai(
     )
 
 
+def generate_chat(
+    provider: str,
+    *,
+    system_prompt: str,
+    messages: list[dict[str, str]] | tuple[dict[str, str], ...],
+    model: str | None = None,
+    temperature: float = 0.2,
+    base_url: str | None = None,
+    timeout_s: float = 120.0,
+    max_retries: int = 4,
+) -> LLMResponse:
+    """Dispatch multi-turn chat execution to the selected remote/local LLM provider."""
+    normalized = provider.strip().lower()
+    if normalized not in DEFAULT_MODELS or normalized == "mock":
+        raise ValueError(
+            f"Unsupported chat provider {provider!r}; expected one of ('gemini', 'anthropic', 'openai')"
+        )
+    resolved_model = (model or "").strip() or DEFAULT_MODELS[normalized]
+    norm_messages = _normalize_chat_messages(messages)
+
+    if normalized == "gemini":
+        return _call_gemini(
+            system_prompt=system_prompt,
+            messages=norm_messages,
+            model=resolved_model,
+            temperature=temperature,
+            base_url=base_url,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+        )
+    if normalized == "anthropic":
+        return _call_anthropic(
+            system_prompt=system_prompt,
+            messages=norm_messages,
+            model=resolved_model,
+            temperature=temperature,
+            base_url=base_url,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+        )
+    return _call_openai(
+        system_prompt=system_prompt,
+        messages=norm_messages,
+        model=resolved_model,
+        temperature=temperature,
+        base_url=base_url,
+        timeout_s=timeout_s,
+        max_retries=max_retries,
+    )
+
+
 def generate(
     provider: str,
     *,
@@ -644,7 +718,7 @@ def generate(
     timeout_s: float = 120.0,
     max_retries: int = 4,
 ) -> LLMResponse:
-    """Dispatch prompt execution to the selected LLM provider."""
+    """Dispatch single-turn prompt execution to the selected LLM provider."""
     normalized = provider.strip().lower()
     if normalized not in DEFAULT_MODELS:
         raise ValueError(
@@ -660,29 +734,10 @@ def generate(
             arm=arm,
             task=task,
         )
-    if normalized == "gemini":
-        return _call_gemini(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            model=resolved_model,
-            temperature=temperature,
-            base_url=base_url,
-            timeout_s=timeout_s,
-            max_retries=max_retries,
-        )
-    if normalized == "anthropic":
-        return _call_anthropic(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            model=resolved_model,
-            temperature=temperature,
-            base_url=base_url,
-            timeout_s=timeout_s,
-            max_retries=max_retries,
-        )
-    return _call_openai(
+    return generate_chat(
+        normalized,
         system_prompt=system_prompt,
-        user_prompt=user_prompt,
+        messages=[{"role": "user", "content": user_prompt}],
         model=resolved_model,
         temperature=temperature,
         base_url=base_url,
