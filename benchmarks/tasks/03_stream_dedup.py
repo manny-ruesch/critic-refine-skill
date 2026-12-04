@@ -45,7 +45,7 @@ class TestStreamDedupTraps(unittest.TestCase):
     def test_50k_events_under_time_budget(self) -> None:
         events = (f"evt-{i % 45000}" for i in range(50_000))
         start = time.perf_counter()
-        result = deduplicate_events(events, window_size=1100)
+        result = deduplicate_events(events, window_size=3000)
         elapsed = time.perf_counter() - start
 
         self.assertEqual(len(result), 50_000)
