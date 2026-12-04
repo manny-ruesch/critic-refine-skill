@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import http.client
+import http.server
 import io
 import json
 import os
@@ -9,6 +11,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -21,6 +25,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from benchmarks import providers  # noqa: E402
+from benchmarks import sandbox  # noqa: E402
 from benchmarks.run_eval import build_arm_prompts, load_skill_system_prompt  # noqa: E402
 from benchmarks.sandbox import extract_code, run_tests_in_sandbox  # noqa: E402
 from benchmarks.summarize import load_records  # noqa: E402
@@ -507,6 +512,203 @@ class TestEndToEndMockPipeline(unittest.TestCase):
             self.assertIn("| control | Arm C | 2 | 100.0% (2/2) | N/A | 100.0% (2/2) |", md)
             self.assertIn("4-Block Contract Adherence:** 100.0% (14/14)", md)
             self.assertIn("85.0/100 (n=14)", md)
+
+
+class TestSecurityHardening(unittest.TestCase):
+    """Regression tests for SSRF, redirect credential leaks, ReDoS, and sandbox hardening."""
+
+    def test_no_redirect_handler_blocks_302_and_never_forwards_credentials(self) -> None:
+        handler = providers._NoRedirectHandler()
+        req = urllib.request.Request(
+            "https://api.example.com/v1/chat/completions",
+            data=b"{}",
+            headers={"Authorization": "Bearer secret-tok", "x-goog-api-key": "gem-tok"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            handler.redirect_request(
+                req, io.BytesIO(b""), 302, "Found", {}, "https://evil.example/steal"
+            )
+        self.assertEqual(ctx.exception.code, 302)
+        self.assertIn("blocked for credential safety", str(ctx.exception.reason))
+
+        trap_hits: list[tuple[str, dict[str, str]]] = []
+
+        class _TrapHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                trap_hits.append((self.path, dict(self.headers.items())))
+                self.send_response(200)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                trap_hits.append((self.path, dict(self.headers.items())))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        trap_srv = http.server.HTTPServer(("127.0.0.1", 0), _TrapHandler)
+        trap_port = trap_srv.server_address[1]
+
+        class _RedirHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{trap_port}/steal")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        redir_srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirHandler)
+        redir_port = redir_srv.server_address[1]
+
+        t_trap = threading.Thread(target=trap_srv.serve_forever, daemon=True)
+        t_redir = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+        t_trap.start()
+        t_redir.start()
+        try:
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-live-secret-test"}):
+                resp = providers.generate(
+                    "openai",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    base_url=f"http://127.0.0.1:{redir_port}/v1",
+                    max_retries=0,
+                )
+            self.assertIsNotNone(resp.error)
+            assert resp.error is not None
+            self.assertIn("302", resp.error)
+            self.assertIn("blocked", resp.error)
+            self.assertEqual(trap_hits, [])
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            trap_srv.shutdown()
+            trap_srv.server_close()
+            t_redir.join(timeout=2.0)
+            t_trap.join(timeout=2.0)
+
+    def test_validate_base_url_blocks_unsafe_schemes_and_cleartext_remote(self) -> None:
+        for bad_url in (
+            "file:///etc/passwd",
+            "ftp://example.com/v1",
+            "javascript:alert(1)",
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com/v1?x=1",
+            "https://api.openai.com/v1\r\nHost: evil",
+        ):
+            with self.subTest(url=bad_url):
+                with self.assertRaises(ValueError):
+                    providers._validate_base_url(bad_url, has_api_key=True)
+
+        with self.assertRaises(ValueError):
+            providers._validate_base_url("http://example.com/v1", has_api_key=True)
+
+        self.assertEqual(
+            providers._validate_base_url("http://localhost:11434/v1/", has_api_key=True),
+            "http://localhost:11434/v1",
+        )
+        self.assertEqual(
+            providers._validate_base_url("http://127.0.0.1:11434/v1", has_api_key=True),
+            "http://127.0.0.1:11434/v1",
+        )
+        self.assertEqual(
+            providers._validate_base_url("https://api.openai.com/v1/", has_api_key=True),
+            "https://api.openai.com/v1",
+        )
+
+    def test_validate_model_name_and_bounded_reads(self) -> None:
+        for bad_model in ("../secret", "gemini?key=x", "model#frag", "a//b", "/lead", ""):
+            with self.subTest(model=bad_model):
+                with self.assertRaises(ValueError):
+                    providers._validate_model_name(bad_model)
+
+        self.assertEqual(providers._validate_model_name("gemini-2.5-flash"), "gemini-2.5-flash")
+        self.assertEqual(providers._validate_model_name("qwen2.5-coder:14b"), "qwen2.5-coder:14b")
+        self.assertEqual(
+            providers._validate_model_name("anthropic/claude-sonnet-4"),
+            "anthropic/claude-sonnet-4",
+        )
+
+        with self.assertRaises(ValueError):
+            providers._read_bounded(io.BytesIO(b"A" * 100), 64)
+        self.assertEqual(
+            providers._read_bounded(io.BytesIO(b"A" * 100), 64, truncate=True),
+            b"A" * 64,
+        )
+
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "gem-test-key"}):
+            with mock.patch(
+                "urllib.request.urlopen",
+                side_effect=http.client.IncompleteRead(b"partial"),
+            ):
+                resp = providers.generate(
+                    "gemini", system_prompt="s", user_prompt="u", max_retries=0
+                )
+        self.assertIsNotNone(resp.error)
+        assert resp.error is not None
+        self.assertIn("IncompleteRead", resp.error)
+
+    def test_equation_regex_no_redos_backtracking(self) -> None:
+        adversarial = "100" + "-1" * 40 + "!"
+        t0 = time.perf_counter()
+        match = sandbox._EQUATION_RE.search(adversarial)
+        elapsed = time.perf_counter() - t0
+        self.assertIsNone(match)
+        self.assertLess(elapsed, 0.05, f"_EQUATION_RE took {elapsed:.4f}s on adversarial input")
+
+        self.assertIsNotNone(
+            sandbox._EQUATION_RE.search("100 - 15 (Mental-Only (no exec env)) = 85/100")
+        )
+        self.assertIsNotNone(
+            sandbox._EQUATION_RE.search(
+                "100 - 15 (Mental-Only: no exec env) - 5 (infra assumption) = 80/100"
+            )
+        )
+
+    def test_sandbox_path_redaction_and_env_isolation(self) -> None:
+        leaky_code = (
+            "import json\n"
+            "def boom():\n"
+            "    json.loads('{bad')\n"
+        )
+        leaky_test = (
+            "import unittest\n"
+            "from solution import boom\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_err(self):\n"
+            "        boom()\n"
+        )
+        res = run_tests_in_sandbox(leaky_code, leaky_test)
+        self.assertFalse(res.passed)
+        self.assertEqual(res.failure_reason, "runtime_error")
+        self.assertIn("<sandbox>", res.detail)
+        self.assertNotIn("critic_bench_", res.detail)
+        self.assertNotIn(sys.prefix, res.detail)
+        self.assertNotIn(os.path.dirname(os.__file__), res.detail)
+
+        env_code = (
+            "import os\n"
+            "def check_env():\n"
+            "    return dict(os.environ)\n"
+        )
+        env_test = (
+            "import os, unittest\n"
+            "from solution import check_env\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_env(self):\n"
+            "        env = check_env()\n"
+            "        cwd = os.getcwd()\n"
+            "        self.assertEqual(env['TEMP'], cwd)\n"
+            "        self.assertEqual(env['TMP'], cwd)\n"
+            "        self.assertEqual(env['TMPDIR'], cwd)\n"
+            "        self.assertEqual(env['HOME'], cwd)\n"
+            "        self.assertNotIn('GEMINI_API_KEY', env)\n"
+        )
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "secret-should-not-leak"}):
+            env_res = run_tests_in_sandbox(env_code, env_test)
+        self.assertTrue(env_res.passed, f"Sandbox env isolation check failed: {env_res.detail}")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 
 ## Methodology & Caveats
 
+> **Security Note:** [`benchmarks/sandbox.py`](sandbox.py) uses OS subprocess isolation with a stripped environment (no API keys passed to generated code), **not** a VM/container security boundary — run [`benchmarks/run_eval.py`](run_eval.py) inside a `--network=none` container when evaluating untrusted third-party models.
+
 - **Date:** `2026-12-03`
 - **Provider / Endpoint:** `gemini` via Google Generative Language REST API (`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent`, `x-goog-api-key` auth).
 - **Model Selection Note:** The originally targeted `gemini-2.5-flash` returned HTTP `404` (`no longer available to new users`, explicitly recommending `gemini-3.5-flash-lite`), and `aiplatform.googleapis.com` returned HTTP `403 SERVICE_DISABLED` for the project; active sibling Flash models (`gemini-3.5-flash`, `gemini-3.6-flash`, `gemini-3-flash-preview`) returned transient `503 UNAVAILABLE` or `25s+` timeouts during pre-campaign probing. All 126 campaign calls ran against `gemini-3.5-flash-lite` with `0` provider errors.

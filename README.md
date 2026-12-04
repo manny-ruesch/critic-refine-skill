@@ -200,6 +200,7 @@ We built a zero-dependency stdlib A/B/C benchmark harness ([`benchmarks/`](bench
   ```bash
   python -B benchmarks/run_eval.py --provider gemini --model gemini-3.5-flash-lite --runs 3
   ```
+- **Security Note:** [`benchmarks/sandbox.py`](benchmarks/sandbox.py) uses OS subprocess isolation with a stripped environment (no API keys passed to generated code), **not** a VM/container security boundary — run [`benchmarks/run_eval.py`](benchmarks/run_eval.py) inside a `--network=none` container when evaluating untrusted third-party models.
 
 ---
 

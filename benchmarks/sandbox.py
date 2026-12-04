@@ -1,4 +1,10 @@
-"""Code extractor, Arm C contract parser, and isolated subprocess sandbox."""
+"""Code extractor, Arm C contract parser, and isolated subprocess sandbox.
+
+Security threat model: this module provides lightweight OS subprocess isolation
+with a stripped environment (zero API keys passed to generated code). It is NOT
+a VM or container security boundary; run ``benchmarks/run_eval.py`` inside a
+``--network=none`` container when evaluating untrusted third-party models.
+"""
 
 from __future__ import annotations
 
@@ -6,10 +12,12 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -37,7 +45,7 @@ _STATUS_LINE_RE = re.compile(r"Verification\s+Status\b", re.IGNORECASE)
 _SCORE_LINE_RE = re.compile(r"Confidence\s+Score\b", re.IGNORECASE)
 _SCORE_FRACTION_RE = re.compile(r"\b(\d{1,3})\s*/\s*100\b")
 _EQUATION_RE = re.compile(
-    r"\b100\b[^\n=]*(?:[-+]\s*\d+[^\n=]*)+\s*=\s*\d{1,3}(?:\s*/\s*100)?"
+    r"\b100\b(?=[^\n=]*[-+]\s*\d+)[^\n=]*=\s*\d{1,3}(?:\s*/\s*100)?"
 )
 _EQUATION_ZERO_PENALTY_RE = re.compile(
     r"\b100\b(?:\s*\([^)\n]*\))?\s*=\s*100(?:\s*/\s*100)?"
@@ -268,17 +276,96 @@ def count_loc(code: str | None) -> int:
     return sum(1 for line in code.splitlines() if line.strip())
 
 
-def _safe_subprocess_env() -> dict[str, str]:
-    """Construct a minimal subprocess environment preserving OS runtime variables."""
+def _safe_subprocess_env(tmp_dir: str) -> dict[str, str]:
+    """Construct a minimal subprocess environment isolated to tmp_dir."""
     env: dict[str, str] = {}
-    for key in ("PATH", "SYSTEMROOT", "COMSPEC", "WINDIR", "TEMP", "TMP", "HOME", "LANG"):
+    for key in ("PATH", "SYSTEMROOT", "COMSPEC", "WINDIR", "LANG"):
         val = os.environ.get(key)
         if val is not None:
             env[key] = val
+    env["TEMP"] = tmp_dir
+    env["TMP"] = tmp_dir
+    env["TMPDIR"] = tmp_dir
+    env["HOME"] = tmp_dir
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONUTF8"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
     return env
+
+
+def _sanitize_traceback_paths(text: str, tmp_dir: str) -> str:
+    """Redact local sandbox and Python installation paths from captured tracebacks."""
+    if not text:
+        return ""
+    replacements: list[tuple[str, str]] = []
+    sandbox_roots = (
+        tmp_dir,
+        os.path.abspath(tmp_dir),
+        os.path.realpath(tmp_dir),
+    )
+    for root in sandbox_roots:
+        if root:
+            replacements.append((root, "<sandbox>"))
+            posix = Path(root).as_posix()
+            if posix != root:
+                replacements.append((posix, "<sandbox>"))
+
+    py_roots = (
+        os.path.dirname(os.__file__),
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+    )
+    for raw_root in py_roots:
+        if not raw_root:
+            continue
+        for candidate in (raw_root, os.path.realpath(raw_root)):
+            if candidate and len(candidate) > 3:
+                replacements.append((candidate, "<python>"))
+                posix = Path(candidate).as_posix()
+                if posix != candidate:
+                    replacements.append((posix, "<python>"))
+
+    deduped: dict[str, str] = {}
+    for prefix, tag in replacements:
+        norm = prefix.rstrip("/\\")
+        if norm and len(norm) > 3 and norm not in deduped:
+            deduped[norm] = tag
+
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    cleaned = text
+    for prefix, tag in sorted(deduped.items(), key=lambda item: len(item[0]), reverse=True):
+        cleaned = re.sub(re.escape(prefix), tag, cleaned, flags=flags)
+    return cleaned
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a timed-out subprocess and any descendants it spawned."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5.0,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 
 def _classify_unittest_failure(returncode: int, combined_output: str) -> tuple[bool, str]:
@@ -332,7 +419,9 @@ def run_tests_in_sandbox(
         )
 
     t0 = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="critic_bench_") as tmp_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="critic_bench_", ignore_cleanup_errors=True
+    ) as tmp_dir:
         tmp_path = Path(tmp_dir)
         (tmp_path / "solution.py").write_text(
             _normalize_lf(code).rstrip() + "\n", encoding="utf-8", newline="\n"
@@ -341,20 +430,43 @@ def run_tests_in_sandbox(
             _normalize_lf(test_source).rstrip() + "\n", encoding="utf-8", newline="\n"
         )
 
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-s", "-m", "unittest", "test_runner.py"],
+            cwd=tmp_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_safe_subprocess_env(tmp_dir),
+            **popen_kwargs,
+        )
+        timed_out = False
+        stdout = ""
+        stderr = ""
         try:
-            proc = subprocess.run(
-                [sys.executable, "-B", "-m", "unittest", "test_runner.py"],
-                cwd=tmp_dir,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                env=_safe_subprocess_env(),
-                check=False,
-            )
+            stdout, stderr = proc.communicate(timeout=timeout_s)
         except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_tree(proc)
+        finally:
+            if proc.poll() is None:
+                _kill_process_tree(proc)
+            try:
+                rem_out, rem_err = proc.communicate(timeout=2.0)
+                stdout = stdout or rem_out or ""
+                stderr = stderr or rem_err or ""
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
+        if timed_out:
             wall_time_s = round(time.perf_counter() - t0, 4)
             return SandboxResult(
                 passed=False,
@@ -365,14 +477,16 @@ def run_tests_in_sandbox(
                 detail=f"Sandbox execution exceeded {timeout_s:.1f}s timeout.",
             )
 
-    wall_time_s = round(time.perf_counter() - t0, 4)
-    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
-    passed, reason = _classify_unittest_failure(proc.returncode, combined)
-    return SandboxResult(
-        passed=passed,
-        failure_reason=reason,
-        loc=loc,
-        wall_time_s=wall_time_s,
-        returncode=proc.returncode,
-        detail=combined[:2000],
-    )
+        wall_time_s = round(time.perf_counter() - t0, 4)
+        combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+        rc = proc.returncode if proc.returncode is not None else -1
+        passed, reason = _classify_unittest_failure(rc, combined)
+        sanitized_detail = _sanitize_traceback_paths(combined, tmp_dir)[:2000]
+        return SandboxResult(
+            passed=passed,
+            failure_reason=reason,
+            loc=loc,
+            wall_time_s=wall_time_s,
+            returncode=proc.returncode,
+            detail=sanitized_detail,
+        )
