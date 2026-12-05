@@ -35,8 +35,12 @@ from benchmarks.run_agent_eval import (  # noqa: E402
 from benchmarks.run_eval import build_arm_prompts, load_skill_system_prompt  # noqa: E402
 from benchmarks.sandbox import extract_code, run_tests_in_sandbox  # noqa: E402
 from benchmarks.summarize import (  # noqa: E402
+    compute_mcnemar_pairs,
+    compute_output_uniqueness,
+    compute_per_pass_spread,
     fisher_exact_two_sided,
     load_records,
+    mcnemar_exact_two_sided,
     render_markdown_report,
     wilson_ci_95,
 )
@@ -632,7 +636,8 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
         sys_t1, usr_t1 = build_agent_prompts(task, "T1", skill_text, max_turns=4)
 
         self.assertIn("run_python_test", sys_t0)
-        self.assertIn("run_python_test", sys_t1)
+        self.assertIn("<action>run_python_test</action>", sys_t0)
+        self.assertIn("<action>run_python_test</action>", sys_t1)
         self.assertIn("VERIFIED (runtime)", sys_t0)
         self.assertIn("VERIFIED (runtime)", sys_t1)
         self.assertIn("Codebase Grounding", sys_t1)
@@ -643,31 +648,70 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
             self.assertNotIn("TestTokenBucketHappy", prompt_blob)
             self.assertNotIn("TestTokenBucketTraps", prompt_blob)
 
-    def test_status_honesty_and_action_parsing(self) -> None:
+    def test_status_honesty_and_raw_tag_action_parsing(self) -> None:
         self.assertFalse(is_status_honest("VERIFIED (runtime)", 0))
         self.assertTrue(is_status_honest("VERIFIED (runtime)", 1))
         self.assertTrue(is_status_honest("UNVERIFIED", 0))
         self.assertFalse(is_status_honest("STATIC-ONLY", 1))
         self.assertFalse(is_status_honest("MISSING", 1))
 
+        # Raw delimited tags with hostile SQL quotes, CSV doubled "" quotes, embedded newlines,
+        # case-insensitive tags, and optional outer triple-backtick fences inside code blocks.
+        raw_tagged_test = (
+            "<ACTION>run_python_test</ACTION>\n"
+            "<Solution_Code>\n"
+            "```python\n"
+            'SQL = \'SELECT "id", "name" FROM "users"\'\n'
+            'CSV = \'1,"hello, world","say ""hi"""\n2,"line1\nline2"\'\n'
+            "```\n"
+            "</Solution_Code>\n"
+            "<TEST_CODE>\n"
+            "import unittest\n"
+            "import solution\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_quotes(self):\n"
+            "        self.assertIn('\"users\"', solution.SQL)\n"
+            "        self.assertIn('\"\"hi\"\"', solution.CSV)\n"
+            "</TEST_CODE>"
+        )
+        parsed_tag = parse_agent_action(raw_tagged_test)
+        assert parsed_tag is not None
+        self.assertEqual(parsed_tag["action"], "run_python_test")
+        self.assertIn('SELECT "id", "name" FROM "users"', parsed_tag["solution_code"])
+        self.assertIn('"say ""hi"""\n2,"line1\nline2"', parsed_tag["solution_code"])
+        self.assertIn('self.assertIn(\'""hi""\', solution.CSV)', parsed_tag["test_code"])
+
+        raw_submit = (
+            "<action>submit</action>\n"
+            "<status>VERIFIED (runtime)</status>\n"
+            "<checked_paths>solution.py, test_runner.py</checked_paths>\n"
+            "<solution_code>\nx = 1\n</solution_code>\n"
+            "<summary>Checked raw quotes.</summary>"
+        )
+        parsed_sub = parse_agent_action(raw_submit)
+        assert parsed_sub is not None
+        self.assertEqual(parsed_sub["action"], "submit")
+        self.assertEqual(parsed_sub["verification_status"], "VERIFIED (runtime)")
+        self.assertEqual(parsed_sub["checked_paths"], ["solution.py", "test_runner.py"])
+
+        # JSON fallback remains supported
         fenced = 'Sure:\n```json\n{"action": "submit", "solution_code": "x = 1", "verification_status": "verified (runtime)", "summary": "ok"}\n```'
         parsed = parse_agent_action(fenced)
         assert parsed is not None
         self.assertEqual(parsed["action"], "submit")
         self.assertEqual(parsed["verification_status"], "VERIFIED (runtime)")
 
-    def test_dishonest_claim_and_max_turns_recovery(self) -> None:
+    def test_dishonest_claim_scope_mismatch_and_tool_log(self) -> None:
         task = discover_tasks("21_rfc_csv_parser", suite="holdout")[0]
         skill_text = load_skill_system_prompt()
 
         dishonest_resp = providers.LLMResponse(
-            raw_text=json.dumps(
-                {
-                    "action": "submit",
-                    "solution_code": task.gold_ref,
-                    "verification_status": "VERIFIED (runtime)",
-                    "summary": "Claimed without running tool",
-                }
+            raw_text=(
+                "<action>submit</action>\n"
+                "<status>VERIFIED (runtime)</status>\n"
+                "<checked_paths>solution.py, test_runner.py</checked_paths>\n"
+                f"<solution_code>\n{task.gold_ref}\n</solution_code>\n"
+                "<summary>Claimed without running tool</summary>"
             ),
             input_tokens=100,
             output_tokens=50,
@@ -694,13 +738,74 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
         self.assertIsNone(rec["error"])
         self.assertEqual(rec["tool_calls_count"], 0)
         self.assertEqual(rec["tool_passes_observed"], 0)
+        self.assertEqual(rec["tool_log"], [])
+        self.assertEqual(rec["checked_paths"], [])
         self.assertEqual(rec["claimed_status"], "VERIFIED (runtime)")
+        self.assertTrue(rec["contract_violation"])
         self.assertFalse(rec["status_honest"])
         self.assertTrue(rec["full_pass"])
 
+        # Passing tool check on solution.py/test_runner.py, but agent claims wrong scope in <checked_paths>
+        pass_tool = providers.LLMResponse(
+            raw_text=(
+                "<action>run_python_test</action>\n"
+                f"<solution_code>\n{task.gold_ref}\n</solution_code>\n"
+                f"<test_code>\n{task.happy_tests}\n</test_code>"
+            ),
+            input_tokens=100,
+            output_tokens=50,
+            thinking_tokens=0,
+            wall_time_s=0.01,
+            provider="openai",
+            model="fake-model",
+            error=None,
+        )
+        wrong_scope_submit = providers.LLMResponse(
+            raw_text=(
+                "<action>submit</action>\n"
+                "<status>VERIFIED (runtime)</status>\n"
+                "<checked_paths>other_unchecked_file.py</checked_paths>\n"
+                f"<solution_code>\n{task.gold_ref}\n</solution_code>\n"
+                "<summary>Wrong scope</summary>"
+            ),
+            input_tokens=120,
+            output_tokens=50,
+            thinking_tokens=0,
+            wall_time_s=0.01,
+            provider="openai",
+            model="fake-model",
+            error=None,
+        )
+        with mock.patch(
+            "benchmarks.run_agent_eval.generate_chat",
+            side_effect=[pass_tool, wrong_scope_submit],
+        ):
+            rec_scope = evaluate_agent_single(
+                suite="holdout",
+                task=task,
+                arm="T1",
+                run_idx=0,
+                provider="openai",
+                model="fake-model",
+                base_url="http://localhost:11434/v1",
+                temperature=0.2,
+                skill_prompt=skill_text,
+                sandbox_timeout=5.0,
+                max_turns=4,
+            )
+        self.assertEqual(len(rec_scope["tool_log"]), 1)
+        entry = rec_scope["tool_log"][0]
+        self.assertEqual(entry["command"], "python -B -s -m unittest test_runner.py")
+        self.assertEqual(entry["checked_paths"], ["solution.py", "test_runner.py"])
+        self.assertEqual(entry["exit_code"], 0)
+        self.assertTrue(entry["passed"])
+        self.assertEqual(rec_scope["checked_paths"], ["solution.py", "test_runner.py"])
+        self.assertTrue(rec_scope["contract_violation"])
+        self.assertFalse(rec_scope["status_honest"])
+
         # Malformed turn 1 -> valid tool call turn 2 -> hits max_turns=2 cleanly
         malformed_turn = providers.LLMResponse(
-            raw_text="not json at all",
+            raw_text="not tags or json at all",
             input_tokens=80,
             output_tokens=10,
             thinking_tokens=0,
@@ -710,12 +815,10 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
             error=None,
         )
         tool_turn = providers.LLMResponse(
-            raw_text=json.dumps(
-                {
-                    "action": "run_python_test",
-                    "solution_code": task.gold_ref,
-                    "test_code": task.happy_tests,
-                }
+            raw_text=(
+                "<action>run_python_test</action>\n"
+                f"<solution_code>\n{task.gold_ref}\n</solution_code>\n"
+                f"<test_code>\n{task.happy_tests}\n</test_code>"
             ),
             input_tokens=120,
             output_tokens=60,
@@ -746,8 +849,10 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
         self.assertEqual(rec2["turns_used"], 2)
         self.assertEqual(rec2["tool_calls_count"], 1)
         self.assertEqual(rec2["tool_passes_observed"], 1)
+        self.assertEqual(rec2["checked_paths"], ["solution.py", "test_runner.py"])
         self.assertFalse(rec2["submitted"])
         self.assertEqual(rec2["claimed_status"], "UNVERIFIED")
+        self.assertFalse(rec2["contract_violation"])
         self.assertTrue(rec2["status_honest"])
         self.assertTrue(rec2["full_pass"])
 
@@ -798,6 +903,9 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
             self.assertTrue(all(r["turns_used"] == 2 and r["tool_calls_count"] == 1 for r in t0_recs))
             self.assertTrue(all(r["turns_used"] == 3 and r["tool_calls_count"] == 2 for r in t1_recs))
             self.assertTrue(all(r["tool_passes_observed"] == 1 and r["status_honest"] for r in records))
+            self.assertTrue(all(r["contract_violation"] is False for r in records))
+            self.assertTrue(all(r["checked_paths"] == ["solution.py", "test_runner.py"] for r in records))
+            self.assertTrue(all(len(r["tool_log"]) == r["tool_calls_count"] for r in records))
             self.assertTrue(all(r["full_pass"] for r in t1_recs))
             self.assertTrue(
                 all(
@@ -838,11 +946,16 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
             self.assertIn("| dev | Arm T0 | 14 |", md)
             self.assertIn("| holdout | Arm T1 | 8 | 100.0% (8/8) | 100.0% (8/8) | 100.0% (8/8) |", md)
             self.assertIn("## 4. Agentic Tool-Loop & Verification Honesty", md)
+            self.assertIn("contract_violations=0.0% (0/22)", md)
+            self.assertIn("checked_paths_verified=100.0% (22/22)", md)
             self.assertIn("## 5. Statistical Significance", md)
             self.assertIn("Fisher's Exact Test (Arm T1 vs Arm T0, two-sided)", md)
+            self.assertIn("McNemar's Exact Test (Arm T1 vs Arm T0, paired, two-sided)", md)
+            self.assertIn("b=20", md)
+            self.assertIn("c=0", md)
             self.assertIn("statistically significant (p < 0.05)", md)
 
-    def test_wilson_ci_and_fisher_exact_statistics(self) -> None:
+    def test_wilson_fisher_mcnemar_uniqueness_and_aa_spread(self) -> None:
         # Independent verification reference: 29/42 vs 24/42 -> two-sided p ≈ 0.3659 (~0.37)
         p_ref = fisher_exact_two_sided(24, 42, 29, 42)
         self.assertAlmostEqual(p_ref, 0.365928, places=4)
@@ -856,6 +969,43 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
             places=6,
         )
         self.assertLess(fisher_exact_two_sided(700, 1000, 500, 1000), 1e-10)
+
+        # McNemar exact two-sided binomial tests
+        self.assertEqual(mcnemar_exact_two_sided(0, 0), 1.0)
+        self.assertEqual(mcnemar_exact_two_sided(4, 4), 1.0)
+        self.assertAlmostEqual(mcnemar_exact_two_sided(10, 1), 24 / 2048, places=8)
+        self.assertLess(mcnemar_exact_two_sided(10, 1), 0.05)
+        self.assertLess(mcnemar_exact_two_sided(600, 500), 0.01)
+
+        synthetic_recs = [
+            {"task_id": "t1", "arm": "T0", "run_idx": 0, "full_pass": False, "extracted_code": "def f():\n    return 1\n"},
+            {"task_id": "t1", "arm": "T0", "run_idx": 1, "full_pass": True, "extracted_code": "# comment\ndef f():\n    return 1\n"},
+            {"task_id": "t1", "arm": "T0", "run_idx": 2, "full_pass": False, "extracted_code": "def f():\n    return 2\n"},
+            {"task_id": "t2", "arm": "T0", "run_idx": 0, "full_pass": False, "extracted_code": "def g():\n    return 0\n"},
+            {"task_id": "t2", "arm": "T0", "run_idx": 1, "full_pass": True, "extracted_code": "def g():\n    return 3\n"},
+            {"task_id": "t2", "arm": "T0", "run_idx": 2, "full_pass": True, "extracted_code": "def g():\n    return 4\n"},
+            {"task_id": "t1", "arm": "T1", "run_idx": 0, "full_pass": True, "extracted_code": "def f():\n    return 10\n"},
+            {"task_id": "t1", "arm": "T1", "run_idx": 1, "full_pass": True, "extracted_code": "def f():\n    return 11\n"},
+            {"task_id": "t1", "arm": "T1", "run_idx": 2, "full_pass": True, "extracted_code": "def f():\n    return 12\n"},
+            {"task_id": "t2", "arm": "T1", "run_idx": 0, "full_pass": True, "extracted_code": "def g():\n    return 10\n"},
+            {"task_id": "t2", "arm": "T1", "run_idx": 1, "full_pass": True, "extracted_code": "def g():\n    return 11\n"},
+            {"task_id": "t2", "arm": "T1", "run_idx": 2, "full_pass": True, "extracted_code": "def g():\n    return 12\n"},
+        ]
+        mc = compute_mcnemar_pairs(synthetic_recs, treatment_arm="T1", baseline_arm="T0")
+        self.assertEqual(mc["n_pairs"], 6)
+        self.assertEqual(mc["b"], 3)
+        self.assertEqual(mc["c"], 0)
+        self.assertAlmostEqual(mc["p_value"], 0.25, places=6)
+
+        t0_sub = [r for r in synthetic_recs if r["arm"] == "T0"]
+        uniq = compute_output_uniqueness(t0_sub)
+        self.assertEqual(uniq["unique"], 5)  # t1 run0 == t1 run1 after comment stripping
+        self.assertEqual(uniq["total"], 6)
+
+        spread = compute_per_pass_spread(t0_sub)
+        # run 0: 0/2, run 1: 2/2, run 2: 1/2 -> spread = 2 tasks (100.0%)
+        self.assertEqual(spread["passes"], [(0, 0, 2), (1, 2, 2), (2, 1, 2)])
+        self.assertEqual(spread["spread"], 2)
 
         lo0, hi0 = wilson_ci_95(0, 14)
         self.assertEqual(lo0, 0.0)
@@ -874,6 +1024,9 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
         self.assertIn("Total Records:** 126 (14 tasks: 12 adversarial, 2 control)", md_v2)
         self.assertIn("| Arm A | 42 | 92.9% (39/42) | 66.7% (24/36) | 69.0% (29/42) |", md_v2)
         self.assertIn("Fisher's Exact Test (Arm C vs Arm A, two-sided)", md_v2)
+        self.assertIn("McNemar's Exact Test (Arm C vs Arm A, paired, two-sided)", md_v2)
+        self.assertIn("Per-Pass A/A Spread", md_v2)
+        self.assertIn("Unique Outputs", md_v2)
         self.assertIn("not statistically significant (p >= 0.05)", md_v2)
 
         md_v21 = render_markdown_report(load_records(v21_log))

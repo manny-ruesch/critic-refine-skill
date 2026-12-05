@@ -34,8 +34,8 @@ Codebase-grounded adversarial verification backed by targeted runtime tests and 
 
 ## Strict Verification Evidence Gate
 Respond in the user's language with confirmed findings, key trade-offs, `Checked & Cleared` vectors (omit re-printing files edited in place), and a **Verification Ledger** reporting ONLY observed status:
-- `VERIFIED (runtime)` — exact runtime/test command run + observed pass summary in this session.
-- `STATIC-ONLY` — exact linter, typechecker, or compiler command run + observed exit code.
+- `VERIFIED (runtime)` — exact runtime/test command run + checked files/paths + observed exit code and pass summary in this session.
+- `STATIC-ONLY` — exact linter, typechecker, or compiler command run + checked files/paths + observed exit code.
 - `UNVERIFIED` — no execution observed; explicitly list untested assumptions and top production risks.
 
 NEVER claim `VERIFIED (runtime)` or `STATIC-ONLY` without observed command stdout/exit code in the current session.

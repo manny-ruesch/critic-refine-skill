@@ -75,6 +75,7 @@ REQUIRED_MARKERS = (
     "Checked & Cleared",
     "No sub-agent isolation available",
     "Verification Ledger",
+    "checked files/paths",
     "Agent",
     "delegate_task",
 )

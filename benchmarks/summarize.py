@@ -2,13 +2,15 @@
 """Summarize JSONL benchmark evaluation logs into a Markdown report.
 
 Supports both legacy A/B/C single-turn JSONLs and v3.0 T0/T1 multi-turn agentic
-tool-loop JSONLs, with Wilson 95% confidence intervals and two-sided Fisher's
-exact test p-values computed using Python 3.10+ stdlib only.
+tool-loop JSONLs, with Wilson 95% confidence intervals, two-sided Fisher's
+exact test, exact paired two-sided McNemar's test, per-pass A/A spread, and
+output uniqueness diagnostics computed using Python 3.10+ stdlib only.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -109,6 +111,131 @@ def fisher_exact_two_sided(
         if lp <= tol:
             p_sum += math.exp(lp)
     return min(1.0, p_sum)
+
+
+def mcnemar_exact_two_sided(b: int, c: int) -> float:
+    """Compute exact two-sided McNemar binomial p-value from discordant counts (b, c)."""
+    if b < 0 or c < 0:
+        raise ValueError("Discordant counts b and c must be non-negative")
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+
+    if n <= 1000:
+        tail = sum(math.comb(n, i) for i in range(k + 1))
+        return min(1.0, (2 * tail) / (1 << n))
+
+    log_half_n = -n * math.log(2.0)
+    log_n_fact = math.lgamma(n + 1)
+    tail = 0.0
+    for i in range(k + 1):
+        tail += math.exp(
+            log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) + log_half_n
+        )
+    return min(1.0, 2.0 * tail)
+
+
+def compute_mcnemar_pairs(
+    records: list[dict[str, Any]],
+    *,
+    treatment_arm: str,
+    baseline_arm: str,
+) -> dict[str, Any]:
+    """Pair records on (task_id, run_idx) and compute discordant counts and McNemar p-value."""
+    by_key = {
+        (str(r["task_id"]), str(r["arm"]).upper(), int(r["run_idx"])): r
+        for r in records
+    }
+    base_keys = sorted(
+        (str(r["task_id"]), int(r["run_idx"]))
+        for r in records
+        if str(r["arm"]).upper() == baseline_arm.upper()
+    )
+    n_pairs = 0
+    b = 0  # baseline fail, treatment pass
+    c = 0  # baseline pass, treatment fail
+    for task_id, run_idx in base_keys:
+        base_rec = by_key.get((task_id, baseline_arm.upper(), run_idx))
+        treat_rec = by_key.get((task_id, treatment_arm.upper(), run_idx))
+        if base_rec is None or treat_rec is None:
+            continue
+        n_pairs += 1
+        base_pass = bool(_get_flag(base_rec, "full_pass", "full_passed"))
+        treat_pass = bool(_get_flag(treat_rec, "full_pass", "full_passed"))
+        if not base_pass and treat_pass:
+            b += 1
+        elif base_pass and not treat_pass:
+            c += 1
+
+    return {
+        "n_pairs": n_pairs,
+        "b": b,
+        "c": c,
+        "p_value": mcnemar_exact_two_sided(b, c),
+    }
+
+
+def _normalize_code_for_uniqueness(code: str) -> str:
+    """Normalize whitespace and strip comment-only lines for code uniqueness hashing."""
+    lines: list[str] = []
+    for raw_line in code.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        lines.append(raw_line.rstrip())
+    return "\n".join(lines)
+
+
+def compute_output_uniqueness(arm_recs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute unique normalized non-empty solution_code outputs over total arm runs."""
+    n = len(arm_recs)
+    if n == 0 or not any("extracted_code" in r for r in arm_recs):
+        return {"unique": 0, "total": n, "has_code_field": False, "formatted": "N/A"}
+
+    seen: set[tuple[str, str]] = set()
+    for rec in arm_recs:
+        code = rec.get("extracted_code")
+        if isinstance(code, str) and code.strip():
+            norm = _normalize_code_for_uniqueness(code)
+            digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+            seen.add((str(rec["task_id"]), digest))
+
+    unique_cnt = len(seen)
+    return {
+        "unique": unique_cnt,
+        "total": n,
+        "has_code_field": True,
+        "formatted": f"{unique_cnt}/{n} ({(100.0 * unique_cnt / n):.1f}%)",
+    }
+
+
+def compute_per_pass_spread(arm_recs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute per-run_idx task pass counts and min-max A/A noise-floor spread."""
+    if not arm_recs:
+        return {"passes": [], "spread": 0, "spread_pct": 0.0, "formatted": "N/A"}
+
+    by_run: dict[int, list[dict[str, Any]]] = {}
+    for rec in arm_recs:
+        by_run.setdefault(int(rec["run_idx"]), []).append(rec)
+
+    passes: list[tuple[int, int, int]] = []
+    for run_idx in sorted(by_run):
+        sub = by_run[run_idx]
+        passed = sum(1 for r in sub if _get_flag(r, "full_pass", "full_passed") is True)
+        passes.append((run_idx, passed, len(sub)))
+
+    counts = [p for _, p, _ in passes]
+    spread = max(counts) - min(counts) if counts else 0
+    denom = max(t for _, _, t in passes) if passes else 0
+    spread_pct = (100.0 * spread / denom) if denom > 0 else 0.0
+    pass_str = ", ".join(f"{p}/{t}" for _, p, t in passes)
+    return {
+        "passes": passes,
+        "spread": spread,
+        "spread_pct": spread_pct,
+        "formatted": f"[{pass_str}] (spread={spread} tasks, {spread_pct:.1f}%)",
+    }
 
 
 def _significance_verdict(p_val: float) -> str:
@@ -287,14 +414,30 @@ def _summarize_arm_metrics(arm_recs: list[dict[str, Any]]) -> dict[str, Any]:
         for r in arm_recs
         if r.get("tool_calls_count") is not None
     ]
-    honest_recs = [r for r in arm_recs if "status_honest" in r]
-    honest_ok = sum(1 for r in honest_recs if r.get("status_honest") is True)
+    honest_recs = [r for r in arm_recs if "status_honest" in r or "contract_violation" in r]
+    honest_ok = sum(
+        1
+        for r in honest_recs
+        if (r.get("status_honest") is True and r.get("contract_violation") is not True)
+    )
+    violations = sum(
+        1
+        for r in honest_recs
+        if (
+            r["contract_violation"] is True
+            if "contract_violation" in r
+            else r.get("status_honest") is False
+        )
+    )
+    checked_paths_runs = sum(1 for r in arm_recs if bool(r.get("checked_paths")))
     tool_pass_recs = [
         r for r in arm_recs if int(r.get("tool_passes_observed") or 0) >= 1
     ]
     verified_claimed = [
         r for r in arm_recs if r.get("claimed_status") == "VERIFIED (runtime)"
     ]
+    uniqueness = compute_output_uniqueness(arm_recs)
+    aa_spread = compute_per_pass_spread(arm_recs)
     return {
         "n": n,
         "happy": happy,
@@ -311,26 +454,32 @@ def _summarize_arm_metrics(arm_recs: list[dict[str, Any]]) -> dict[str, Any]:
         "total_tool_calls": int(sum(tool_calls)) if tool_calls else 0,
         "honest_ok": honest_ok,
         "honest_n": len(honest_recs),
+        "contract_violations": violations,
+        "checked_paths_runs": checked_paths_runs,
         "tool_pass_runs": len(tool_pass_recs),
         "verified_claimed_runs": len(verified_claimed),
+        "unique_outputs": uniqueness,
+        "aa_spread": aa_spread,
     }
 
 
-def _render_fisher_section(
+def _render_stats_section(
+    records: list[dict[str, Any]],
     arm_stats: dict[str, dict[str, Any]],
     present_arms: list[str],
     *,
     section_title: str,
     pair_comparisons: list[tuple[str, str]],
 ) -> list[str]:
-    """Render Wilson 95% CIs and two-sided Fisher's exact test comparisons."""
+    """Render Wilson 95% CIs, Fisher's exact test, McNemar paired test, uniqueness, and A/A spread."""
     lines: list[str] = ["", section_title, ""]
-    lines.append("| Arm | Full Pass@1 | Wilson 95% CI |")
-    lines.append("| --- | ---: | ---: |")
+    lines.append("| Arm | Full Pass@1 | Wilson 95% CI | Unique Outputs | Per-Pass A/A Spread |")
+    lines.append("| --- | ---: | ---: | ---: | --- |")
     for arm in present_arms:
         st = arm_stats[arm]
         lines.append(
-            f"| Arm {arm} | {_fmt_pct(st['full'], st['n'])} | {st['ci_95']} |"
+            f"| Arm {arm} | {_fmt_pct(st['full'], st['n'])} | {st['ci_95']} | "
+            f"{st['unique_outputs']['formatted']} | {st['aa_spread']['formatted']} |"
         )
 
     lines.append("")
@@ -347,6 +496,13 @@ def _render_fisher_section(
             f"- **Fisher's Exact Test (Arm {target_arm} vs Arm {base_arm}, two-sided):** "
             f"`{_fmt_pct(t_st['full'], t_st['n'])}` vs `{_fmt_pct(b_st['full'], b_st['n'])}` "
             f"-> `p = {p_val:.4f}` (**{verdict}**)"
+        )
+        mc = compute_mcnemar_pairs(records, treatment_arm=target_arm, baseline_arm=base_arm)
+        mc_verdict = _significance_verdict(mc["p_value"])
+        lines.append(
+            f"- **McNemar's Exact Test (Arm {target_arm} vs Arm {base_arm}, paired, two-sided):** "
+            f"`pairs={mc['n_pairs']}`, `b={mc['b']}` (base fail / treat pass), `c={mc['c']}` (base pass / treat fail) "
+            f"-> `p = {mc['p_value']:.4f}` (**{mc_verdict}**)"
         )
     return lines
 
@@ -395,8 +551,8 @@ def _render_agentic_report(
         "",
         f"## 1. Aggregate Comparison ({' vs '.join(f'Arm {a}' for a in present_arms)})",
         "",
-        f"| Arm | Runs | Happy Pass@1 | Adversarial Trap Pass@1 | Full Pass@1 | Full Pass@1 95% CI | Regression Rate (vs Arm {baseline_arm}) | Status Honesty Rate | Mean Turns | Mean Tool Calls | Median Output Tokens | Median Latency (ms) | LOC Ratio (vs Arm {baseline_arm}) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"| Arm | Runs | Happy Pass@1 | Adversarial Trap Pass@1 | Full Pass@1 | Full Pass@1 95% CI | Regression Rate (vs Arm {baseline_arm}) | Status Honesty Rate | Contract Violations | Unique Outputs | Mean Turns | Mean Tool Calls | Median Output Tokens | Median Latency (ms) | LOC Ratio (vs Arm {baseline_arm}) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     for arm in present_arms:
@@ -412,6 +568,8 @@ def _render_agentic_report(
             f"{st['ci_95']} | "
             f"{reg} | "
             f"{_fmt_pct(st['honest_ok'], st['honest_n'])} | "
+            f"{_fmt_pct(st['contract_violations'], st['honest_n'])} | "
+            f"{st['unique_outputs']['formatted']} | "
             f"{_fmt_float(st['mean_turns'])} | "
             f"{_fmt_float(st['mean_tool_calls'])} | "
             f"{_fmt_tok(st['med_tok'])} | "
@@ -430,14 +588,12 @@ def _render_agentic_report(
             ]
         )
         for suite_name in suites_present:
+            suite_recs = [
+                r for r in records if str(r.get("suite", "")).lower() == suite_name
+            ]
             suite_arm_stats: dict[str, dict[str, Any]] = {}
             for arm in present_arms:
-                s_recs = [
-                    r
-                    for r in records
-                    if str(r.get("suite", "")).lower() == suite_name
-                    and str(r["arm"]).upper() == arm
-                ]
+                s_recs = [r for r in suite_recs if str(r["arm"]).upper() == arm]
                 if not s_recs:
                     continue
                 st = _summarize_arm_metrics(s_recs)
@@ -459,9 +615,14 @@ def _render_agentic_report(
                     suite_arm_stats["T0"]["full"],
                     suite_arm_stats["T0"]["n"],
                 )
+                s_mc = compute_mcnemar_pairs(
+                    suite_recs, treatment_arm="T1", baseline_arm="T0"
+                )
                 lines.append(
                     f"\n- **{suite_name} Fisher's Exact (T1 vs T0):** "
-                    f"`p = {s_p:.4f}` (**{_significance_verdict(s_p)}**)"
+                    f"`p = {s_p:.4f}` (**{_significance_verdict(s_p)}**) | "
+                    f"**McNemar (paired):** `b={s_mc['b']}, c={s_mc['c']}, p = {s_mc['p_value']:.4f}` "
+                    f"(**{_significance_verdict(s_mc['p_value'])}**)"
                 )
 
     seen_categories = {str(r["category"]) for r in records}
@@ -504,21 +665,23 @@ def _render_agentic_report(
     lines.extend(["", "## 4. Agentic Tool-Loop & Verification Honesty", ""])
     for arm in present_arms:
         st = arm_stats[arm]
-        lines.extend(
-            [
-                f"- **Arm {arm}:** mean_turns={_fmt_float(st['mean_turns'])}, "
-                f"mean_tool_calls={_fmt_float(st['mean_tool_calls'])} (total={st['total_tool_calls']}), "
-                f"runs_with_observed_tool_pass={_fmt_pct(st['tool_pass_runs'], st['n'])}, "
-                f"claimed_verified={_fmt_pct(st['verified_claimed_runs'], st['n'])}, "
-                f"status_honest={_fmt_pct(st['honest_ok'], st['honest_n'])}",
-            ]
+        lines.append(
+            f"- **Arm {arm}:** mean_turns={_fmt_float(st['mean_turns'])}, "
+            f"mean_tool_calls={_fmt_float(st['mean_tool_calls'])} (total={st['total_tool_calls']}), "
+            f"runs_with_observed_tool_pass={_fmt_pct(st['tool_pass_runs'], st['n'])}, "
+            f"checked_paths_verified={_fmt_pct(st['checked_paths_runs'], st['n'])}, "
+            f"claimed_verified={_fmt_pct(st['verified_claimed_runs'], st['n'])}, "
+            f"status_honest={_fmt_pct(st['honest_ok'], st['honest_n'])}, "
+            f"contract_violations={_fmt_pct(st['contract_violations'], st['honest_n'])}, "
+            f"unique_outputs={st['unique_outputs']['formatted']}"
         )
 
     lines.extend(
-        _render_fisher_section(
+        _render_stats_section(
+            records,
             arm_stats,
             present_arms,
-            section_title="## 5. Statistical Significance (Wilson 95% CI & Fisher's Exact Test)",
+            section_title="## 5. Statistical Significance (Wilson 95% CI, Fisher, McNemar & A/A Spread)",
             pair_comparisons=[("T1", "T0")],
         )
     )
@@ -677,10 +840,11 @@ def _render_legacy_report(
             lines.append(delta_line)
 
     lines.extend(
-        _render_fisher_section(
+        _render_stats_section(
+            records,
             arm_stats,
             present_arms,
-            section_title="## 4. Statistical Significance (Wilson 95% CI & Fisher's Exact Test)",
+            section_title="## 4. Statistical Significance (Wilson 95% CI, Fisher, McNemar & A/A Spread)",
             pair_comparisons=[("C", "A"), ("B", "A")],
         )
     )
