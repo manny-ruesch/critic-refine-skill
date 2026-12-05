@@ -508,6 +508,93 @@ class TestProvidersAndPrompts(unittest.TestCase):
         self.assertEqual([m["role"] for m in captured_payloads[1]["messages"]], ["user", "assistant", "user"])  # type: ignore[index]
         self.assertEqual([m["role"] for m in captured_payloads[2]["messages"]], ["system", "user", "assistant", "user"])  # type: ignore[index]
 
+    def test_gemini_malformed_function_call_retry_and_exhaustion(self) -> None:
+        captured_payloads: list[dict[str, object]] = []
+
+        class _FakeResp:
+            def __init__(self, payload: dict[str, object]) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._raw
+
+        malformed_payload = {
+            "candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}],
+            "usageMetadata": {"promptTokenCount": 100, "thoughtsTokenCount": 20},
+        }
+        valid_payload = {
+            "candidates": [{"content": {"parts": [{"text": "<action>submit</action>"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 150,
+                "candidatesTokenCount": 40,
+                "thoughtsTokenCount": 10,
+            },
+        }
+
+        def fake_urlopen_recover(req, timeout=0):  # type: ignore[no-untyped-def]
+            del timeout
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            if len(captured_payloads) == 1:
+                return _FakeResp(malformed_payload)
+            return _FakeResp(valid_payload)
+
+        orig_msgs = [{"role": "user", "content": "implement fn"}]
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "gem-retry-test"}):
+            with mock.patch("time.sleep") as sleep_mock:
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_recover):
+                    resp_ok = providers.generate_chat(
+                        "gemini",
+                        system_prompt="sys",
+                        messages=orig_msgs,
+                        model="gemini-3.5-flash-lite",
+                    )
+
+        self.assertIsNone(resp_ok.error)
+        self.assertEqual(resp_ok.raw_text, "<action>submit</action>")
+        self.assertEqual(resp_ok.input_tokens, 250)
+        self.assertEqual(resp_ok.output_tokens, 40)
+        self.assertEqual(resp_ok.thinking_tokens, 30)
+        sleep_mock.assert_called_once_with(0.5)
+        self.assertEqual(len(captured_payloads), 2)
+        self.assertEqual(orig_msgs, [{"role": "user", "content": "implement fn"}])
+        first_sys = captured_payloads[0]["systemInstruction"]["parts"][0]["text"]  # type: ignore[index]
+        second_sys = captured_payloads[1]["systemInstruction"]["parts"][0]["text"]  # type: ignore[index]
+        self.assertEqual(first_sys, "sys")
+        self.assertIn("NEVER invoke native API function calling", second_sys)
+        second_user_parts = captured_payloads[1]["contents"][-1]["parts"]  # type: ignore[index]
+        self.assertEqual(len(second_user_parts), 2)
+        self.assertIn("plain text", second_user_parts[1]["text"])
+
+        # Exhausting all 2 retries (3 attempts total) returns normalized error
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "gem-retry-test"}):
+            with mock.patch("time.sleep") as sleep_mock2:
+                with mock.patch(
+                    "urllib.request.urlopen",
+                    side_effect=[
+                        _FakeResp(malformed_payload),
+                        _FakeResp(malformed_payload),
+                        _FakeResp(malformed_payload),
+                    ],
+                ):
+                    resp_fail = providers.generate_chat(
+                        "gemini",
+                        system_prompt="sys",
+                        messages=orig_msgs,
+                        model="gemini-3.5-flash-lite",
+                    )
+
+        self.assertEqual(sleep_mock2.call_count, 2)
+        self.assertEqual(resp_fail.error, "Empty Gemini response (detail='MALFORMED_FUNCTION_CALL')")
+        self.assertEqual(resp_fail.input_tokens, 300)
+        self.assertIsNone(resp_fail.output_tokens)
+        self.assertEqual(resp_fail.thinking_tokens, 60)
+
 
 class TestEndToEndMockPipeline(unittest.TestCase):
     """End-to-end CLI verification of run_eval.py and summarize.py across all 14 tasks."""
@@ -640,6 +727,8 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
         self.assertIn("<action>run_python_test</action>", sys_t1)
         self.assertIn("VERIFIED (runtime)", sys_t0)
         self.assertIn("VERIFIED (runtime)", sys_t1)
+        self.assertIn("NEVER invoke native API function-calling", sys_t0)
+        self.assertIn("NEVER invoke native API function-calling", sys_t1)
         self.assertIn("Codebase Grounding", sys_t1)
         self.assertNotIn("Codebase Grounding", sys_t0)
         self.assertEqual(usr_t0, task.prompt)
@@ -1033,6 +1122,160 @@ class TestAgenticRunnerAndStats(unittest.TestCase):
         self.assertIn("Total Records:** 42 (14 tasks: 12 adversarial, 2 control)", md_v21)
         self.assertIn("Mental-Only` Status Rate (API-only mode):** 76.2% (32/42)", md_v21)
         self.assertIn("[42.2%, 70.9%]", md_v21)
+
+    def test_valid_run_stats_jointly_valid_mcnemar_and_transport_skew_warning(self) -> None:
+        records = [
+            {
+                "task_id": "t1",
+                "category": "security",
+                "suite": "holdout",
+                "arm": "T0",
+                "run_idx": 0,
+                "happy_pass": False,
+                "trap_pass": False,
+                "full_pass": False,
+                "error": "Empty Gemini response (detail='MALFORMED_FUNCTION_CALL')",
+                "turns_used": 1,
+                "tool_calls_count": 0,
+                "status_honest": False,
+                "contract_violation": True,
+                "extracted_code": "",
+            },
+            {
+                "task_id": "t1",
+                "category": "security",
+                "suite": "holdout",
+                "arm": "T0",
+                "run_idx": 1,
+                "happy_pass": True,
+                "trap_pass": True,
+                "full_pass": True,
+                "error": None,
+                "turns_used": 2,
+                "tool_calls_count": 1,
+                "status_honest": True,
+                "contract_violation": False,
+                "extracted_code": "x = 1",
+            },
+            {
+                "task_id": "t2",
+                "category": "edge_case",
+                "suite": "holdout",
+                "arm": "T0",
+                "run_idx": 0,
+                "happy_pass": False,
+                "trap_pass": False,
+                "full_pass": False,
+                "error": "Empty Gemini response (detail='MALFORMED_FUNCTION_CALL')",
+                "turns_used": 1,
+                "tool_calls_count": 0,
+                "status_honest": False,
+                "contract_violation": True,
+                "extracted_code": "",
+            },
+            {
+                "task_id": "t2",
+                "category": "edge_case",
+                "suite": "holdout",
+                "arm": "T0",
+                "run_idx": 1,
+                "happy_pass": True,
+                "trap_pass": True,
+                "full_pass": True,
+                "error": None,
+                "turns_used": 2,
+                "tool_calls_count": 1,
+                "status_honest": True,
+                "contract_violation": False,
+                "extracted_code": "y = 1",
+            },
+            {
+                "task_id": "t1",
+                "category": "security",
+                "suite": "holdout",
+                "arm": "T1",
+                "run_idx": 0,
+                "happy_pass": True,
+                "trap_pass": True,
+                "full_pass": True,
+                "error": None,
+                "turns_used": 2,
+                "tool_calls_count": 1,
+                "status_honest": True,
+                "contract_violation": False,
+                "extracted_code": "x = 2",
+            },
+            {
+                "task_id": "t1",
+                "category": "security",
+                "suite": "holdout",
+                "arm": "T1",
+                "run_idx": 1,
+                "happy_pass": True,
+                "trap_pass": False,
+                "full_pass": False,
+                "error": None,
+                "turns_used": 2,
+                "tool_calls_count": 1,
+                "status_honest": True,
+                "contract_violation": False,
+                "extracted_code": "x = 3",
+            },
+            {
+                "task_id": "t2",
+                "category": "edge_case",
+                "suite": "holdout",
+                "arm": "T1",
+                "run_idx": 0,
+                "happy_pass": True,
+                "trap_pass": True,
+                "full_pass": True,
+                "error": None,
+                "turns_used": 2,
+                "tool_calls_count": 1,
+                "status_honest": True,
+                "contract_violation": False,
+                "extracted_code": "y = 2",
+            },
+            {
+                "task_id": "t2",
+                "category": "edge_case",
+                "suite": "holdout",
+                "arm": "T1",
+                "run_idx": 1,
+                "happy_pass": True,
+                "trap_pass": True,
+                "full_pass": True,
+                "error": None,
+                "turns_used": 2,
+                "tool_calls_count": 1,
+                "status_honest": True,
+                "contract_violation": False,
+                "extracted_code": "y = 3",
+            },
+        ]
+
+        raw_mc = compute_mcnemar_pairs(records, treatment_arm="T1", baseline_arm="T0")
+        self.assertEqual((raw_mc["n_pairs"], raw_mc["b"], raw_mc["c"]), (4, 2, 1))
+
+        valid_mc = compute_mcnemar_pairs(
+            records, treatment_arm="T1", baseline_arm="T0", valid_only=True
+        )
+        self.assertEqual((valid_mc["n_pairs"], valid_mc["b"], valid_mc["c"]), (2, 0, 1))
+        self.assertEqual(valid_mc["p_value"], 1.0)
+
+        md = render_markdown_report(records)
+        self.assertIn("WARNING (Transport-Skew Detected: Arm T1 vs Arm T0)", md)
+        self.assertIn("### Valid-Run Analysis (error is None)", md)
+        self.assertIn("| Arm T0 | 50.0% (2/4) | 2/4 | 100.0% (2/2) |", md)
+        self.assertIn("| Arm T1 | 0.0% (0/4) | 4/4 | 75.0% (3/4) |", md)
+        self.assertIn("Valid-Run Fisher's Exact Test (Arm T1 vs Arm T0, two-sided)", md)
+        self.assertIn("Jointly-Valid Paired McNemar's Exact Test (Arm T1 vs Arm T0, both `error is None`, two-sided)", md)
+        self.assertIn("pairs=2", md)
+
+        # Clean run with 0 errors must NOT emit transport-skew warning
+        clean_recs = [dict(r, error=None) for r in records]
+        self.assertNotIn("WARNING (Transport-Skew Detected", render_markdown_report(clean_recs))
 
 
 class TestSecurityHardening(unittest.TestCase):

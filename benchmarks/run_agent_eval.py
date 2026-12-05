@@ -61,9 +61,10 @@ _OUTER_CODE_FENCE_RE = re.compile(
     re.DOTALL,
 )
 
-SHARED_TOOL_PROTOCOL = """## Execution Tool & Turn Protocol
-You have access to a Python 3.10+ stdlib sandbox tool `run_python_test` (5s timeout per execution, no network, isolated temp directory).
-On EVERY turn, respond using raw delimited tags (no JSON escaping needed) in ONE of these two formats:
+SHARED_TOOL_PROTOCOL = """## Execution Sandbox & Plain-Text Turn Protocol
+This harness runs an external Python 3.10+ stdlib test runner (5s timeout per execution, no network, isolated temp directory) triggered by the plain-text tag `<action>run_python_test</action>`.
+CRITICAL FORMAT RULE: Reply ONLY in plain text using the raw XML tags `<action>`, `<solution_code>`, `<test_code>`, `<status>`, `<checked_paths>`, `<summary>`. NEVER invoke native API function-calling, tool-call blocks, or JSON tool schemas.
+On EVERY turn, respond in ONE of these two plain-text formats (no JSON escaping needed):
 
 1. Run your own tests against your current draft:
 <action>run_python_test</action>

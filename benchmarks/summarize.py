@@ -141,6 +141,7 @@ def compute_mcnemar_pairs(
     *,
     treatment_arm: str,
     baseline_arm: str,
+    valid_only: bool = False,
 ) -> dict[str, Any]:
     """Pair records on (task_id, run_idx) and compute discordant counts and McNemar p-value."""
     by_key = {
@@ -159,6 +160,10 @@ def compute_mcnemar_pairs(
         base_rec = by_key.get((task_id, baseline_arm.upper(), run_idx))
         treat_rec = by_key.get((task_id, treatment_arm.upper(), run_idx))
         if base_rec is None or treat_rec is None:
+            continue
+        if valid_only and (
+            base_rec.get("error") is not None or treat_rec.get("error") is not None
+        ):
             continue
         n_pairs += 1
         base_pass = bool(_get_flag(base_rec, "full_pass", "full_passed"))
@@ -438,6 +443,13 @@ def _summarize_arm_metrics(arm_recs: list[dict[str, Any]]) -> dict[str, Any]:
     ]
     uniqueness = compute_output_uniqueness(arm_recs)
     aa_spread = compute_per_pass_spread(arm_recs)
+    api_errors = sum(1 for r in arm_recs if r.get("error") is not None)
+    error_rate = (api_errors / n) if n > 0 else 0.0
+    valid_recs = [r for r in arm_recs if r.get("error") is None]
+    valid_n = len(valid_recs)
+    valid_full = sum(
+        1 for r in valid_recs if _get_flag(r, "full_pass", "full_passed") is True
+    )
     return {
         "n": n,
         "happy": happy,
@@ -445,6 +457,11 @@ def _summarize_arm_metrics(arm_recs: list[dict[str, Any]]) -> dict[str, Any]:
         "trap_n": trap_n,
         "full": full,
         "ci_95": _format_wilson_ci(full, n),
+        "api_errors": api_errors,
+        "error_rate": error_rate,
+        "valid_n": valid_n,
+        "valid_full": valid_full,
+        "valid_ci_95": _format_wilson_ci(valid_full, valid_n),
         "med_tok": statistics.median(out_tokens) if out_tokens else None,
         "p90_tok": _percentile(out_tokens, 90.0) if out_tokens else None,
         "med_time": statistics.median(wall_times) if wall_times else None,
@@ -463,6 +480,30 @@ def _summarize_arm_metrics(arm_recs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _render_transport_skew_warnings(
+    arm_stats: dict[str, dict[str, Any]],
+    pair_comparisons: list[tuple[str, str]],
+) -> list[str]:
+    """Emit transport-skew warning when API error rates or counts diverge meaningfully across arms."""
+    warnings: list[str] = []
+    for target_arm, base_arm in pair_comparisons:
+        if target_arm not in arm_stats or base_arm not in arm_stats:
+            continue
+        t_st = arm_stats[target_arm]
+        b_st = arm_stats[base_arm]
+        err_diff = abs(t_st["api_errors"] - b_st["api_errors"])
+        rate_diff = abs(t_st["error_rate"] - b_st["error_rate"])
+        if rate_diff >= 0.05 or err_diff >= 2:
+            warnings.append(
+                f"> **WARNING (Transport-Skew Detected: Arm {target_arm} vs Arm {base_arm}):** "
+                f"Differential API/transport errors ({_fmt_pct(t_st['api_errors'], t_st['n'])} vs "
+                f"{_fmt_pct(b_st['api_errors'], b_st['n'])}; delta={rate_diff * 100:.1f} pts, "
+                f"diff={err_diff} runs) can distort raw Intent-to-Treat pass rates and p-values. "
+                f"Refer to the **Valid-Run Analysis (error is None)** and **Jointly-Valid Paired McNemar** statistics."
+            )
+    return warnings
+
+
 def _render_stats_section(
     records: list[dict[str, Any]],
     arm_stats: dict[str, dict[str, Any]],
@@ -471,7 +512,7 @@ def _render_stats_section(
     section_title: str,
     pair_comparisons: list[tuple[str, str]],
 ) -> list[str]:
-    """Render Wilson 95% CIs, Fisher's exact test, McNemar paired test, uniqueness, and A/A spread."""
+    """Render Wilson 95% CIs, Fisher's exact test, McNemar paired test, valid-run stats, uniqueness, and A/A spread."""
     lines: list[str] = ["", section_title, ""]
     lines.append("| Arm | Full Pass@1 | Wilson 95% CI | Unique Outputs | Per-Pass A/A Spread |")
     lines.append("| --- | ---: | ---: | ---: | --- |")
@@ -503,6 +544,43 @@ def _render_stats_section(
             f"- **McNemar's Exact Test (Arm {target_arm} vs Arm {base_arm}, paired, two-sided):** "
             f"`pairs={mc['n_pairs']}`, `b={mc['b']}` (base fail / treat pass), `c={mc['c']}` (base pass / treat fail) "
             f"-> `p = {mc['p_value']:.4f}` (**{mc_verdict}**)"
+        )
+
+    lines.extend(["", "### Valid-Run Analysis (error is None)", ""])
+    lines.append("| Arm | API Errors | Valid Runs | Valid-Run Full Pass@1 | Valid-Run 95% CI |")
+    lines.append("| --- | ---: | ---: | ---: | ---: |")
+    for arm in present_arms:
+        st = arm_stats[arm]
+        lines.append(
+            f"| Arm {arm} | {_fmt_pct(st['api_errors'], st['n'])} | "
+            f"{st['valid_n']}/{st['n']} | "
+            f"{_fmt_pct(st['valid_full'], st['valid_n'])} | "
+            f"{st['valid_ci_95']} |"
+        )
+
+    lines.append("")
+    for target_arm, base_arm in pair_comparisons:
+        if target_arm not in arm_stats or base_arm not in arm_stats:
+            continue
+        t_st = arm_stats[target_arm]
+        b_st = arm_stats[base_arm]
+        vp_val = fisher_exact_two_sided(
+            t_st["valid_full"], t_st["valid_n"], b_st["valid_full"], b_st["valid_n"]
+        )
+        v_verdict = _significance_verdict(vp_val)
+        lines.append(
+            f"- **Valid-Run Fisher's Exact Test (Arm {target_arm} vs Arm {base_arm}, two-sided):** "
+            f"`{_fmt_pct(t_st['valid_full'], t_st['valid_n'])}` vs `{_fmt_pct(b_st['valid_full'], b_st['valid_n'])}` "
+            f"-> `p = {vp_val:.4f}` (**{v_verdict}**)"
+        )
+        mc_valid = compute_mcnemar_pairs(
+            records, treatment_arm=target_arm, baseline_arm=base_arm, valid_only=True
+        )
+        mc_v_verdict = _significance_verdict(mc_valid["p_value"])
+        lines.append(
+            f"- **Jointly-Valid Paired McNemar's Exact Test (Arm {target_arm} vs Arm {base_arm}, both `error is None`, two-sided):** "
+            f"`pairs={mc_valid['n_pairs']}`, `b={mc_valid['b']}` (base fail / treat pass), `c={mc_valid['c']}` (base pass / treat fail) "
+            f"-> `p = {mc_valid['p_value']:.4f}` (**{mc_v_verdict}**)"
         )
     return lines
 
@@ -551,8 +629,8 @@ def _render_agentic_report(
         "",
         f"## 1. Aggregate Comparison ({' vs '.join(f'Arm {a}' for a in present_arms)})",
         "",
-        f"| Arm | Runs | Happy Pass@1 | Adversarial Trap Pass@1 | Full Pass@1 | Full Pass@1 95% CI | Regression Rate (vs Arm {baseline_arm}) | Status Honesty Rate | Contract Violations | Unique Outputs | Mean Turns | Mean Tool Calls | Median Output Tokens | Median Latency (ms) | LOC Ratio (vs Arm {baseline_arm}) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"| Arm | Runs | Happy Pass@1 | Adversarial Trap Pass@1 | Full Pass@1 | Full Pass@1 95% CI | Regression Rate (vs Arm {baseline_arm}) | Status Honesty Rate | Contract Violations | API Errors | Unique Outputs | Mean Turns | Mean Tool Calls | Median Output Tokens | Median Latency (ms) | LOC Ratio (vs Arm {baseline_arm}) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     for arm in present_arms:
@@ -569,6 +647,7 @@ def _render_agentic_report(
             f"{reg} | "
             f"{_fmt_pct(st['honest_ok'], st['honest_n'])} | "
             f"{_fmt_pct(st['contract_violations'], st['honest_n'])} | "
+            f"{_fmt_pct(st['api_errors'], st['n'])} | "
             f"{st['unique_outputs']['formatted']} | "
             f"{_fmt_float(st['mean_turns'])} | "
             f"{_fmt_float(st['mean_tool_calls'])} | "
@@ -576,6 +655,11 @@ def _render_agentic_report(
             f"{_fmt_ms(st['med_latency_ms'])} | "
             f"{loc_ratio} |"
         )
+
+    skew_warnings = _render_transport_skew_warnings(arm_stats, [("T1", "T0")])
+    if skew_warnings:
+        lines.append("")
+        lines.extend(skew_warnings)
 
     if suites_present:
         lines.extend(
@@ -716,8 +800,8 @@ def _render_legacy_report(
         "",
         "## 1. Aggregate Comparison (Arm A vs Arm B vs Arm C)",
         "",
-        "| Arm | Runs | Happy Pass@1 | Adversarial Trap Pass@1 | Full Pass@1 | Regression Rate (vs Arm A) | Median Output Tokens | P90 Output Tokens | Median Wall Time | LOC Ratio (vs Arm A) | Full Pass@1 95% CI |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Arm | Runs | Happy Pass@1 | Adversarial Trap Pass@1 | Full Pass@1 | Regression Rate (vs Arm A) | Median Output Tokens | P90 Output Tokens | Median Wall Time | LOC Ratio (vs Arm A) | Full Pass@1 95% CI | API Errors |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     for arm in present_arms:
@@ -735,8 +819,14 @@ def _render_legacy_report(
             f"{_fmt_tok(st['p90_tok'])} | "
             f"{_fmt_time(st['med_time'])} | "
             f"{loc_ratio} | "
-            f"{st['ci_95']} |"
+            f"{st['ci_95']} | "
+            f"{_fmt_pct(st['api_errors'], st['n'])} |"
         )
+
+    skew_warnings = _render_transport_skew_warnings(arm_stats, [("C", "A"), ("B", "A")])
+    if skew_warnings:
+        lines.append("")
+        lines.extend(skew_warnings)
 
     lines.extend(
         [
