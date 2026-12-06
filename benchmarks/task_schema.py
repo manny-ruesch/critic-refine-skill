@@ -15,6 +15,9 @@ sys.dont_write_bytecode = True
 
 BENCHMARKS_DIR = Path(__file__).resolve().parent
 TASKS_DIR = BENCHMARKS_DIR / "tasks"
+HOLDOUT_TASKS_DIR = BENCHMARKS_DIR / "tasks_holdout"
+
+VALID_SUITES: tuple[str, ...] = ("dev", "holdout", "all")
 
 VALID_CATEGORIES: tuple[str, ...] = (
     "concurrency",
@@ -70,7 +73,9 @@ class BenchmarkTask:
         if not isinstance(self.trap_tests, str):
             raise ValueError(f"{self.task_id}: trap_tests must be a string")
         if self.category != "control" and not self.trap_tests.strip():
-            raise ValueError(f"{self.task_id}: trap_tests must be non-empty for category {self.category!r}")
+            raise ValueError(
+                f"{self.task_id}: trap_tests must be non-empty for category {self.category!r}"
+            )
 
 
 def _load_task_file(path: Path) -> BenchmarkTask:
@@ -124,12 +129,8 @@ def _normalize_task_ids(task_ids: Sequence[str] | str | None) -> list[str] | Non
     return ordered
 
 
-def discover_tasks(
-    task_ids: Sequence[str] | str | None = None,
-    tasks_dir: Path | None = None,
-) -> list[BenchmarkTask]:
-    """Discover benchmark tasks sorted by filename, optionally filtered by task IDs."""
-    directory = tasks_dir if tasks_dir is not None else TASKS_DIR
+def _load_dir_tasks(directory: Path) -> list[BenchmarkTask]:
+    """Load all sorted task files from a single directory."""
     if not directory.is_dir():
         raise FileNotFoundError(f"Tasks directory does not exist: {directory}")
 
@@ -141,15 +142,39 @@ def discover_tasks(
         ),
         key=lambda p: p.name,
     )
+    return [_load_task_file(path) for path in task_files]
 
-    loaded: list[BenchmarkTask] = []
-    by_id: dict[str, BenchmarkTask] = {}
-    for path in task_files:
-        task = _load_task_file(path)
-        if task.task_id in by_id:
-            raise ValueError(f"Duplicate task_id discovered: {task.task_id!r}")
-        by_id[task.task_id] = task
-        loaded.append(task)
+
+def discover_tasks_with_suite(
+    task_ids: Sequence[str] | str | None = None,
+    *,
+    suite: str = "dev",
+    tasks_dir: Path | None = None,
+) -> list[tuple[str, BenchmarkTask]]:
+    """Discover benchmark tasks paired with suite label ('dev' or 'holdout')."""
+    if tasks_dir is not None:
+        dirs: list[tuple[str, Path]] = [(suite if suite in ("dev", "holdout") else "dev", tasks_dir)]
+    else:
+        normalized_suite = suite.strip().lower()
+        if normalized_suite not in VALID_SUITES:
+            raise ValueError(
+                f"Invalid suite {suite!r}; expected one of {VALID_SUITES}"
+            )
+        dirs = []
+        if normalized_suite in ("dev", "all"):
+            dirs.append(("dev", TASKS_DIR))
+        if normalized_suite in ("holdout", "all"):
+            dirs.append(("holdout", HOLDOUT_TASKS_DIR))
+
+    loaded: list[tuple[str, BenchmarkTask]] = []
+    by_id: dict[str, tuple[str, BenchmarkTask]] = {}
+    for suite_label, directory in dirs:
+        for task in _load_dir_tasks(directory):
+            if task.task_id in by_id:
+                raise ValueError(f"Duplicate task_id discovered: {task.task_id!r}")
+            entry = (suite_label, task)
+            by_id[task.task_id] = entry
+            loaded.append(entry)
 
     requested = _normalize_task_ids(task_ids)
     if requested is None:
@@ -162,3 +187,19 @@ def discover_tasks(
             f"Unknown task ID(s): {', '.join(missing)}. Available: {available}"
         )
     return [by_id[tid] for tid in requested]
+
+
+def discover_tasks(
+    task_ids: Sequence[str] | str | None = None,
+    tasks_dir: Path | None = None,
+    suite: str = "dev",
+) -> list[BenchmarkTask]:
+    """Discover benchmark tasks sorted by filename, optionally filtered by suite and IDs."""
+    return [
+        task
+        for _, task in discover_tasks_with_suite(
+            task_ids=task_ids,
+            suite=suite,
+            tasks_dir=tasks_dir,
+        )
+    ]

@@ -23,7 +23,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from benchmarks.providers import DEFAULT_MODELS, generate  # noqa: E402
 from benchmarks.sandbox import extract_code, run_tests_in_sandbox  # noqa: E402
-from benchmarks.task_schema import BenchmarkTask, discover_tasks  # noqa: E402
+from benchmarks.task_schema import BenchmarkTask, VALID_SUITES, discover_tasks  # noqa: E402
 
 SKILL_PATH = ROOT_DIR / "SKILL.md"
 VALID_ARMS = ("A", "B", "C")
@@ -249,6 +249,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Number of repeated runs per (task, arm) pair (default: 3).",
     )
     parser.add_argument(
+        "--suite",
+        choices=VALID_SUITES,
+        default="dev",
+        help="Task suite to run: dev (14), holdout (8), or all (22) (default: dev).",
+    )
+    parser.add_argument(
         "--tasks",
         default="all",
         help="Task IDs (comma-separated) or 'all' (default: all).",
@@ -290,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         arms = parse_arms(args.arms)
-        tasks = discover_tasks(args.tasks)
+        tasks = discover_tasks(args.tasks, suite=args.suite)
         skill_prompt = load_skill_system_prompt() if "C" in arms else ""
     except (OSError, ValueError, TypeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

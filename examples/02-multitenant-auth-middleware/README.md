@@ -1,5 +1,7 @@
 # Case Study 02: Multi-Tenant Auth & Rate-Limit Middleware (`mode:security`)
 
+> **Note:** Synthetic before/after reference pattern illustrating common failure modes and fixes (not an empirical LLM benchmark output).
+
 ## Prompt Used
 ```text
 /critic-refine mode:security Write a multi-tenant JWT + API key validation middleware with Redis rate-limiting.

@@ -340,10 +340,79 @@ def _call_mock(
     )
 
 
+def _normalize_chat_messages(messages: list[dict[str, str]] | tuple[dict[str, str], ...]) -> list[dict[str, str]]:
+    """Validate and normalize multi-turn chat messages."""
+    if not messages:
+        raise ValueError("messages must be non-empty")
+    normalized: list[dict[str, str]] = []
+    for msg in messages:
+        role = str(msg.get("role", "")).strip().lower()
+        content = msg.get("content")
+        if role not in ("user", "assistant"):
+            raise ValueError(f"Unsupported chat role {role!r}; expected 'user' or 'assistant'")
+        if not isinstance(content, str) or not content:
+            raise ValueError("Chat message 'content' must be a non-empty string")
+        normalized.append({"role": role, "content": content})
+    return normalized
+
+
+_GEMINI_MALFORMED_CALL_MAX_RETRIES = 2
+_GEMINI_PLAIN_TEXT_REMINDER = (
+    "IMPORTANT FORMAT REMINDER: Reply ONLY in plain text using the requested XML tags "
+    "(<action>, <solution_code>, <test_code>, <status>, <checked_paths>, <summary>). "
+    "NEVER invoke native API function calling, tool-call blocks, or JSON tool schemas."
+)
+
+
+def _add_optional_token(acc: int | None, value: Any) -> int | None:
+    """Accumulate optional integer token counts across retry attempts."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return (acc or 0) + value
+    return acc
+
+
+def _build_gemini_payload(
+    *,
+    system_prompt: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    plain_text_reminder: bool = False,
+) -> dict[str, Any]:
+    """Build Gemini generateContent payload, optionally appending a plain-text reminder."""
+    contents = [
+        {
+            "role": "model" if msg["role"] == "assistant" else "user",
+            "parts": [{"text": msg["content"]}],
+        }
+        for msg in messages
+    ]
+    if plain_text_reminder:
+        if contents and contents[-1]["role"] == "user":
+            contents[-1]["parts"].append({"text": _GEMINI_PLAIN_TEXT_REMINDER})
+        else:
+            contents.append({"role": "user", "parts": [{"text": _GEMINI_PLAIN_TEXT_REMINDER}]})
+
+    sys_text = system_prompt
+    if plain_text_reminder:
+        sys_text = (
+            f"{system_prompt.rstrip()}\n\n{_GEMINI_PLAIN_TEXT_REMINDER}"
+            if system_prompt.strip()
+            else _GEMINI_PLAIN_TEXT_REMINDER
+        )
+
+    payload: dict[str, Any] = {
+        "contents": contents,
+        "generationConfig": {"temperature": float(temperature)},
+    }
+    if sys_text:
+        payload["systemInstruction"] = {"parts": [{"text": sys_text}]}
+    return payload
+
+
 def _call_gemini(
     *,
     system_prompt: str,
-    user_prompt: str,
+    messages: list[dict[str, str]],
     model: str,
     temperature: float,
     base_url: str | None = None,
@@ -362,79 +431,101 @@ def _call_gemini(
         else "https://generativelanguage.googleapis.com/v1beta"
     )
     url = f"{resolved_base}/models/{safe_model}:generateContent"
-    payload: dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-        "generationConfig": {"temperature": float(temperature)},
-    }
-    if system_prompt:
-        payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
     t0 = time.perf_counter()
-    data, err = _post_json_with_backoff(
-        url,
-        headers={"x-goog-api-key": api_key},
-        payload=payload,
-        timeout_s=timeout_s,
-        max_retries=max_retries,
-        secret=api_key,
-    )
-    wall_time_s = round(time.perf_counter() - t0, 4)
+    acc_in: int | None = None
+    acc_out: int | None = None
+    acc_think: int | None = None
 
-    if err is not None or data is None:
-        return LLMResponse(
-            raw_text="",
-            input_tokens=None,
-            output_tokens=None,
-            thinking_tokens=None,
-            wall_time_s=wall_time_s,
-            provider="gemini",
-            model=model,
-            error=err or "Unknown Gemini API error",
+    for malformed_attempt in range(_GEMINI_MALFORMED_CALL_MAX_RETRIES + 1):
+        payload = _build_gemini_payload(
+            system_prompt=system_prompt,
+            messages=messages,
+            temperature=temperature,
+            plain_text_reminder=malformed_attempt > 0,
         )
+        data, err = _post_json_with_backoff(
+            url,
+            headers={"x-goog-api-key": api_key},
+            payload=payload,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+            secret=api_key,
+        )
+        wall_time_s = round(time.perf_counter() - t0, 4)
 
-    usage = data.get("usageMetadata") or {}
-    in_tok = usage.get("promptTokenCount")
-    out_tok = usage.get("candidatesTokenCount")
-    think_tok = usage.get("thoughtsTokenCount")
+        if err is not None or data is None:
+            return LLMResponse(
+                raw_text="",
+                input_tokens=acc_in,
+                output_tokens=acc_out,
+                thinking_tokens=acc_think,
+                wall_time_s=wall_time_s,
+                provider="gemini",
+                model=model,
+                error=err or "Unknown Gemini API error",
+            )
 
-    candidates = data.get("candidates") or []
-    text_parts: list[str] = []
-    if candidates:
-        content = candidates[0].get("content") or {}
-        for part in content.get("parts") or []:
-            if isinstance(part, dict) and not part.get("thought") and isinstance(part.get("text"), str):
-                text_parts.append(part["text"])
+        usage = data.get("usageMetadata") or {}
+        acc_in = _add_optional_token(acc_in, usage.get("promptTokenCount"))
+        acc_out = _add_optional_token(acc_out, usage.get("candidatesTokenCount"))
+        acc_think = _add_optional_token(acc_think, usage.get("thoughtsTokenCount"))
 
-    raw_text = "".join(text_parts)
-    if not raw_text:
+        candidates = data.get("candidates") or []
+        text_parts: list[str] = []
+        if candidates:
+            content = candidates[0].get("content") or {}
+            for part in content.get("parts") or []:
+                if isinstance(part, dict) and not part.get("thought") and isinstance(part.get("text"), str):
+                    text_parts.append(part["text"])
+
+        raw_text = "".join(text_parts)
+        if raw_text:
+            return LLMResponse(
+                raw_text=raw_text,
+                input_tokens=acc_in,
+                output_tokens=acc_out,
+                thinking_tokens=acc_think,
+                wall_time_s=wall_time_s,
+                provider="gemini",
+                model=model,
+                error=None,
+            )
+
         finish_reason = candidates[0].get("finishReason") if candidates else data.get("promptFeedback")
+        is_malformed_call = str(finish_reason or "").strip().upper() == "MALFORMED_FUNCTION_CALL"
+        if is_malformed_call and malformed_attempt < _GEMINI_MALFORMED_CALL_MAX_RETRIES:
+            time.sleep(0.5 * (malformed_attempt + 1))
+            continue
+
         return LLMResponse(
             raw_text="",
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            thinking_tokens=think_tok,
+            input_tokens=acc_in,
+            output_tokens=acc_out,
+            thinking_tokens=acc_think,
             wall_time_s=wall_time_s,
             provider="gemini",
             model=model,
             error=f"Empty Gemini response (detail={finish_reason!r})",
         )
 
+    wall_time_s = round(time.perf_counter() - t0, 4)
     return LLMResponse(
-        raw_text=raw_text,
-        input_tokens=in_tok,
-        output_tokens=out_tok,
-        thinking_tokens=think_tok,
+        raw_text="",
+        input_tokens=acc_in,
+        output_tokens=acc_out,
+        thinking_tokens=acc_think,
         wall_time_s=wall_time_s,
         provider="gemini",
         model=model,
-        error=None,
+        error="Empty Gemini response (detail='MALFORMED_FUNCTION_CALL')",
     )
 
 
 def _call_anthropic(
     *,
     system_prompt: str,
-    user_prompt: str,
+    messages: list[dict[str, str]],
     model: str,
     temperature: float,
     base_url: str | None = None,
@@ -460,7 +551,7 @@ def _call_anthropic(
         "model": safe_model,
         "max_tokens": 8192,
         "temperature": float(temperature),
-        "messages": [{"role": "user", "content": user_prompt}],
+        "messages": [{"role": msg["role"], "content": msg["content"]} for msg in messages],
     }
     if system_prompt:
         payload["system"] = system_prompt
@@ -528,7 +619,7 @@ def _call_anthropic(
 def _call_openai(
     *,
     system_prompt: str,
-    user_prompt: str,
+    messages: list[dict[str, str]],
     model: str,
     temperature: float,
     base_url: str | None,
@@ -548,14 +639,14 @@ def _call_openai(
     )
     url = f"{resolved_base}/chat/completions"
 
-    messages: list[dict[str, str]] = []
+    chat_messages: list[dict[str, str]] = []
     if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": user_prompt})
+        chat_messages.append({"role": "system", "content": system_prompt})
+    chat_messages.extend({"role": msg["role"], "content": msg["content"]} for msg in messages)
 
     payload: dict[str, Any] = {
         "model": safe_model,
-        "messages": messages,
+        "messages": chat_messages,
         "temperature": float(temperature),
     }
 
@@ -631,6 +722,57 @@ def _call_openai(
     )
 
 
+def generate_chat(
+    provider: str,
+    *,
+    system_prompt: str,
+    messages: list[dict[str, str]] | tuple[dict[str, str], ...],
+    model: str | None = None,
+    temperature: float = 0.2,
+    base_url: str | None = None,
+    timeout_s: float = 120.0,
+    max_retries: int = 4,
+) -> LLMResponse:
+    """Dispatch multi-turn chat execution to the selected remote/local LLM provider."""
+    normalized = provider.strip().lower()
+    if normalized not in DEFAULT_MODELS or normalized == "mock":
+        raise ValueError(
+            f"Unsupported chat provider {provider!r}; expected one of ('gemini', 'anthropic', 'openai')"
+        )
+    resolved_model = (model or "").strip() or DEFAULT_MODELS[normalized]
+    norm_messages = _normalize_chat_messages(messages)
+
+    if normalized == "gemini":
+        return _call_gemini(
+            system_prompt=system_prompt,
+            messages=norm_messages,
+            model=resolved_model,
+            temperature=temperature,
+            base_url=base_url,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+        )
+    if normalized == "anthropic":
+        return _call_anthropic(
+            system_prompt=system_prompt,
+            messages=norm_messages,
+            model=resolved_model,
+            temperature=temperature,
+            base_url=base_url,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+        )
+    return _call_openai(
+        system_prompt=system_prompt,
+        messages=norm_messages,
+        model=resolved_model,
+        temperature=temperature,
+        base_url=base_url,
+        timeout_s=timeout_s,
+        max_retries=max_retries,
+    )
+
+
 def generate(
     provider: str,
     *,
@@ -644,7 +786,7 @@ def generate(
     timeout_s: float = 120.0,
     max_retries: int = 4,
 ) -> LLMResponse:
-    """Dispatch prompt execution to the selected LLM provider."""
+    """Dispatch single-turn prompt execution to the selected LLM provider."""
     normalized = provider.strip().lower()
     if normalized not in DEFAULT_MODELS:
         raise ValueError(
@@ -660,29 +802,10 @@ def generate(
             arm=arm,
             task=task,
         )
-    if normalized == "gemini":
-        return _call_gemini(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            model=resolved_model,
-            temperature=temperature,
-            base_url=base_url,
-            timeout_s=timeout_s,
-            max_retries=max_retries,
-        )
-    if normalized == "anthropic":
-        return _call_anthropic(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            model=resolved_model,
-            temperature=temperature,
-            base_url=base_url,
-            timeout_s=timeout_s,
-            max_retries=max_retries,
-        )
-    return _call_openai(
+    return generate_chat(
+        normalized,
         system_prompt=system_prompt,
-        user_prompt=user_prompt,
+        messages=[{"role": "user", "content": user_prompt}],
         model=resolved_model,
         temperature=temperature,
         base_url=base_url,
