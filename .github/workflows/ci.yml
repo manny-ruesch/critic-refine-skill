@@ -36,6 +36,9 @@ jobs:
       - name: Validate SKILL.md, adapters, docs, and LF endings
         run: python -B scripts/validate_skill.py
 
+      - name: Run deterministic verification gate & 160-run v3 replay tests
+        run: python -B -m unittest hooks/test_verification_gate.py -v
+
       - name: Run before/after benchmark suite
         run: python -B -m unittest discover -s examples -p "test_*.py" -v
 
