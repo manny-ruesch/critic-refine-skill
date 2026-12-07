@@ -162,6 +162,8 @@ class PathResolver:
         if "\\" in decoded:
             raise AccessDeniedError("backslash path separator rejected")
 
+        if decoded.startswith("/") or Path(decoded).is_absolute():
+            raise AccessDeniedError("absolute path rejected")
         raw_stripped = decoded.lstrip("/")
         if not raw_stripped or Path(raw_stripped).is_absolute():
             raise AccessDeniedError("absolute or empty path rejected")

@@ -238,7 +238,8 @@ class TestVerificationGateInvariants(unittest.TestCase):
                 "def verify_token(token: str) -> bool:\n    return token == 'secret'\n# edit\n",
             )
 
-            # Real subprocess run of unittest on an empty test file: exits 0 with `Ran 0 tests`
+            # Real subprocess run of unittest on an empty test file: exits 0 on Python <=3.11
+            # and exit code 5 (NO_TESTS_RAN) on Python 3.12+, always printing `Ran 0 tests`.
             rec = _run_gate_cli(
                 [
                     "record",
@@ -255,7 +256,7 @@ class TestVerificationGateInvariants(unittest.TestCase):
                 ],
                 cwd=repo,
             )
-            self.assertEqual(rec.returncode, 0)
+            self.assertIn(rec.returncode, (0, 5))
             self.assertIn("Ran 0 tests", rec.stderr)
 
             ver = _run_gate_cli(
@@ -265,7 +266,43 @@ class TestVerificationGateInvariants(unittest.TestCase):
             self.assertNotEqual(ver.returncode, 0)
             res = json.loads(ver.stdout)
             self.assertEqual(res["verdict"], vg.UNVERIFIED)
-            self.assertEqual(res["reason"], "zero_tests_run")
+            if rec.returncode == 0:
+                self.assertEqual(res["reason"], "zero_tests_run")
+            else:
+                self.assertIn(res["reason"], ("zero_tests_run", "runtime_nonzero_exit"))
+
+            # Explicitly test exit_code == 0 with `Ran 0 tests` across all Python versions (incl. 3.12+)
+            ptu_unittest = _run_gate_cli(
+                ["hook", "post-tool-use"],
+                cwd=repo,
+                stdin_payload={
+                    "session_id": "sess-unittest-zero-exit0",
+                    "cwd": str(repo),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "python -B -m unittest tests/test_empty.py"},
+                    "tool_response": {
+                        "stdout": "",
+                        "stderr": "\n----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nOK\n",
+                        "exit_code": 0,
+                    },
+                },
+            )
+            self.assertEqual(ptu_unittest.returncode, 0)
+            ver_u0 = _run_gate_cli(
+                [
+                    "verify",
+                    "--session-id",
+                    "sess-unittest-zero-exit0",
+                    "--targets",
+                    "tests/test_empty.py",
+                    "--json",
+                ],
+                cwd=repo,
+            )
+            self.assertNotEqual(ver_u0.returncode, 0)
+            res_u0 = json.loads(ver_u0.stdout)
+            self.assertEqual(res_u0["verdict"], vg.UNVERIFIED)
+            self.assertEqual(res_u0["reason"], "zero_tests_run")
 
             # Also verify pytest `collected 0 items` / `no tests ran` via post-tool-use hook
             ptu = _run_gate_cli(
@@ -286,7 +323,9 @@ class TestVerificationGateInvariants(unittest.TestCase):
             self.assertEqual(ptu.returncode, 0)
             ver2 = _run_gate_cli(["verify", "--session-id", "sess-pytest-zero", "--json"], cwd=repo)
             self.assertNotEqual(ver2.returncode, 0)
-            self.assertEqual(json.loads(ver2.stdout)["verdict"], vg.UNVERIFIED)
+            res2 = json.loads(ver2.stdout)
+            self.assertEqual(res2["verdict"], vg.UNVERIFIED)
+            self.assertEqual(res2["reason"], "zero_tests_run")
 
     def test_05_static_only_pass_is_capped_at_static_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
