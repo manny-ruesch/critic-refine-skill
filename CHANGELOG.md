@@ -5,6 +5,19 @@ All notable changes to `critic-refine-skill` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.1] - 2026-12-08
+
+### Changed
+- **Tightened `FAILED (runtime)` vs `STALE-PASS` Boundary (`hooks/verification_gate.py`, `SKILL.md`, `README.md`) — Community Feedback (WAQAS AHMAD):**
+  - Reclassified trailing accepted runtime test failures (`exit_code != 0`) after an earlier passing run — including rerunning against identical target file hashes (`H1 -> H1`) — from `STALE-PASS` to top-level **`FAILED (runtime)`** while keeping `reason = "trailing_runtime_failure_after_pass"` and preserving the earlier passing event in the append-only session JSONL ledger and `latest_passing_event`.
+  - Reserved **`STALE-PASS`** strictly for `target_hash_changed_after_pass` (a valid passing runtime run occurred, no subsequent runtime check failed, and hashed target files mutated on disk without being re-verified).
+  - Updated `SKILL.md` to `v4.1.1` (`37/40` lines), bumped `scripts/validate_skill.py`, regenerated Claude Code and Cursor adapters with zero drift, and aligned `README.md`.
+
+### Added
+- **Same-Hash `pass -> fail` Regression Test & Updated v3.0.0 Replay Assertions (`hooks/test_verification_gate.py`):**
+  - Added `test_15_same_hash_pass_then_fail_is_failed_runtime_and_preserves_ledger_history` verifying `PASS` on hashes `H1` -> rerun against identical hashes `H1` exiting non-zero -> `FAILED (runtime)` (`trailing_runtime_failure_after_pass`), `hook stop --strict` block (`exit 2`), and intact append-only JSONL ledger history containing both events.
+  - Updated `test_03_trailing_failure_after_passes_is_failed_runtime` and the 160-run `v3.0.0` offline replay assertion for `gemini-3.5-flash-lite` row `69` (`21_rfc_csv_parser`, `[pass, pass, FAIL]`) to expect `FAILED (runtime)` (`trailing_runtime_failure_after_pass`), keeping `0/160` false `VERIFIED (runtime)`.
+
 ## [4.1.0] - 2026-12-07
 
 ### Added

@@ -1346,11 +1346,15 @@ def evaluate_ledger_events(
         last_pass_ev = events[last_pass_idx]
         base_result["latest_passing_event"] = last_pass_ev
 
-        # Check for any trailing failing runtime run after the latest passing check.
+        # Check for any trailing accepted failing runtime check after the latest passing check.
+        # Reserve STALE-PASS strictly for target_hash_changed_after_pass; a trailing runtime
+        # failure (including same-hash pass -> fail) classifies as FAILED (runtime) while
+        # preserving the earlier passing event in ledger history and latest_passing_event.
         trailing_failures = [
             idx
             for idx in runtime_indices
             if idx > last_pass_idx
+            and events[idx].get("accepted", True) is True
             and (
                 events[idx].get("exit_code") != 0
                 or events[idx].get("passed") is False
@@ -1359,7 +1363,7 @@ def evaluate_ledger_events(
             )
         ]
         if trailing_failures:
-            base_result["verdict"] = STALE_PASS
+            base_result["verdict"] = FAILED_RUNTIME
             base_result["reason"] = "trailing_runtime_failure_after_pass"
             return base_result
 

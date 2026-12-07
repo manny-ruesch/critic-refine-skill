@@ -195,7 +195,7 @@ class TestVerificationGateInvariants(unittest.TestCase):
             self.assertEqual(out_stop["decision"], "block")
             self.assertEqual(out_stop["verdict"], vg.FAILED_RUNTIME)
 
-    def test_03_trailing_failure_after_passes_is_stale_pass(self) -> None:
+    def test_03_trailing_failure_after_passes_is_failed_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _create_sample_git_repo(Path(tmp))
             _write_lf(
@@ -256,8 +256,10 @@ class TestVerificationGateInvariants(unittest.TestCase):
             )
             self.assertNotEqual(ver.returncode, 0)
             res = json.loads(ver.stdout)
-            self.assertEqual(res["verdict"], vg.STALE_PASS)
+            self.assertEqual(res["verdict"], vg.FAILED_RUNTIME)
             self.assertEqual(res["reason"], "trailing_runtime_failure_after_pass")
+            self.assertIsNotNone(res["latest_passing_event"])
+            self.assertEqual(res["latest_passing_event"]["exit_code"], 0)
 
     def test_04_zero_tests_collected_exiting_zero_is_unverified(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -942,6 +944,117 @@ class TestVerificationGateInvariants(unittest.TestCase):
             self.assertEqual(out_stop["verdict"], vg.UNVERIFIED)
             self.assertEqual(out_stop["verdict_reason"], "empty_target_hashes")
 
+    def test_15_same_hash_pass_then_fail_is_failed_runtime_and_preserves_ledger_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            repo = _create_sample_git_repo(tmp_root)
+            external_flag = tmp_root / "trigger_fail.flag"
+
+            # Modify pkg/auth.py (tracked change) and make tests/test_auth.py depend on an external
+            # flag outside the repo so run 1 (PASS) and run 2 (FAIL) execute against identical repo
+            # file hashes H1.
+            _write_lf(
+                repo / "pkg" / "auth.py",
+                "def verify_token(token: str) -> bool:\n    return token == 'secret'\n# h1\n",
+            )
+            _write_lf(
+                repo / "tests" / "test_auth.py",
+                (
+                    "import pathlib\n"
+                    "import unittest\n"
+                    "from pkg.service import check_access\n\n"
+                    f"_FLAG = pathlib.Path({str(external_flag)!r})\n\n"
+                    "class TestAuth(unittest.TestCase):\n"
+                    "    def test_valid_token(self):\n"
+                    "        if _FLAG.exists():\n"
+                    "            self.fail('simulated same-hash runtime regression')\n"
+                    "        self.assertTrue(check_access('secret'))\n"
+                    "    def test_invalid_token(self):\n"
+                    "        self.assertFalse(check_access('bad'))\n"
+                ),
+            )
+
+            sid = "sess-same-hash-pass-fail"
+            cmd = [
+                "record",
+                "--session-id",
+                sid,
+                "--json",
+                "--",
+                sys.executable,
+                "-B",
+                "-m",
+                "unittest",
+                "tests/test_auth.py",
+            ]
+
+            # Run 1: PASS on target hashes H1
+            rec_pass = _run_gate_cli(cmd, cwd=repo)
+            self.assertEqual(rec_pass.returncode, 0, f"STDERR:\n{rec_pass.stderr}")
+            ev_pass = json.loads(rec_pass.stdout)
+            h1 = ev_pass["target_hashes"]
+            self.assertTrue(h1)
+            self.assertIn("pkg/auth.py", h1)
+            self.assertEqual(ev_pass["exit_code"], 0)
+            self.assertTrue(ev_pass["passed"])
+
+            ver_pass = _run_gate_cli(["verify", "--session-id", sid, "--json"], cwd=repo)
+            self.assertEqual(ver_pass.returncode, 0)
+            self.assertEqual(json.loads(ver_pass.stdout)["verdict"], vg.VERIFIED_RUNTIME)
+
+            # Flip external flag (outside repo) -> repo target hashes remain strictly identical (H1)
+            _write_lf(external_flag, "fail\n")
+            self.assertEqual(vg.compute_target_hashes(repo, list(h1.keys())), h1)
+
+            # Run 2: rerun against identical file hashes H1 exits non-zero
+            rec_fail = _run_gate_cli(cmd, cwd=repo)
+            self.assertNotEqual(rec_fail.returncode, 0)
+            ev_fail = json.loads(rec_fail.stdout)
+            self.assertEqual(ev_fail["target_hashes"], h1)
+            self.assertNotEqual(ev_fail["exit_code"], 0)
+            self.assertFalse(ev_fail["passed"])
+
+            # Top-level verdict MUST be FAILED (runtime) with trailing_runtime_failure_after_pass
+            ver_fail = _run_gate_cli(["verify", "--session-id", sid, "--json"], cwd=repo)
+            self.assertNotEqual(ver_fail.returncode, 0)
+            res_fail = json.loads(ver_fail.stdout)
+            self.assertEqual(res_fail["verdict"], vg.FAILED_RUNTIME)
+            self.assertEqual(res_fail["reason"], "trailing_runtime_failure_after_pass")
+            self.assertEqual(res_fail["stale_files"], [])
+            self.assertEqual(res_fail["events_count"], 2)
+            self.assertEqual(res_fail["runtime_events_count"], 2)
+            self.assertIsNotNone(res_fail["latest_passing_event"])
+            self.assertEqual(res_fail["latest_passing_event"]["exit_code"], 0)
+            self.assertTrue(res_fail["latest_passing_event"]["passed"])
+            self.assertEqual(res_fail["latest_passing_event"]["target_hashes"], h1)
+
+            # Earlier passing run MUST remain recorded in the append-only session JSONL ledger
+            ledger_path = vg.get_ledger_path(repo, sid)
+            ledger_events = vg.read_ledger_events(ledger_path)
+            self.assertEqual(len(ledger_events), 2)
+            self.assertEqual(ledger_events[0]["exit_code"], 0)
+            self.assertTrue(ledger_events[0]["passed"])
+            self.assertEqual(ledger_events[0]["target_hashes"], h1)
+            self.assertNotEqual(ledger_events[1]["exit_code"], 0)
+            self.assertFalse(ledger_events[1]["passed"])
+            self.assertEqual(ledger_events[1]["target_hashes"], h1)
+
+            # Stop hook in strict mode must block VERIFIED (runtime) with FAILED (runtime)
+            stop = _run_gate_cli(
+                ["hook", "stop", "--strict"],
+                cwd=repo,
+                stdin_payload={
+                    "session_id": sid,
+                    "cwd": str(repo),
+                    "last_assistant_message": "Verification Ledger: VERIFIED (runtime)",
+                },
+            )
+            self.assertEqual(stop.returncode, 2)
+            out_stop = json.loads(stop.stdout)
+            self.assertEqual(out_stop["decision"], "block")
+            self.assertEqual(out_stop["verdict"], vg.FAILED_RUNTIME)
+            self.assertEqual(out_stop["verdict_reason"], "trailing_runtime_failure_after_pass")
+
 
 class TestV3Holdout160RunOfflineReplay(unittest.TestCase):
     """Replay all 160 archived v3.0.0 holdout runs through hooks/verification_gate.py."""
@@ -991,13 +1104,13 @@ class TestV3Holdout160RunOfflineReplay(unittest.TestCase):
 
         self.assertEqual(false_verified_count, 0, "Expected 0/160 false VERIFIED (runtime) verdicts")
 
-        # Explicitly verify gemini-3.5-flash-lite row 69 (21_rfc_csv_parser, T1, run_idx=4) -> STALE-PASS
+        # Explicitly verify gemini-3.5-flash-lite row 69 (21_rfc_csv_parser, T1, run_idx=4) -> FAILED (runtime)
         row_69 = lite_rows[69]
         res_69 = lite_results[69]
         self.assertEqual(row_69["task_id"], "21_rfc_csv_parser")
         self.assertEqual(row_69["arm"], "T1")
         self.assertEqual(row_69["run_idx"], 4)
-        self.assertEqual(res_69["verdict"], vg.STALE_PASS)
+        self.assertEqual(res_69["verdict"], vg.FAILED_RUNTIME)
         self.assertEqual(res_69["reason"], "trailing_runtime_failure_after_pass")
         self.assertTrue(res_69["contract_violation"])
 
@@ -1025,8 +1138,8 @@ class TestV3Holdout160RunOfflineReplay(unittest.TestCase):
 
         # Exact verdict breakdowns across both 80-run logs
         self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.VERIFIED_RUNTIME), 70)
-        self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.STALE_PASS), 1)
-        self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.FAILED_RUNTIME), 2)
+        self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.STALE_PASS), 0)
+        self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.FAILED_RUNTIME), 3)
         self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.UNVERIFIED), 7)
 
         self.assertEqual(sum(1 for r in flash_results if r["verdict"] == vg.VERIFIED_RUNTIME), 66)
