@@ -5,7 +5,7 @@ argument-hint: "[mode:security|performance|low-latency|cost] [deep] <task or fil
 
 <!-- GENERATED FILE - DO NOT EDIT DIRECTLY. Source: SKILL.md | Generator: scripts/build_adapters.py -->
 
-# Critic-Refine (Claude Code Command — v4.1.0)
+# Critic-Refine (Claude Code Command — v4.1.1)
 
 ## Install Paths & Claude Code Routing
 - **Primary Native Skill Path:** Install canonical `SKILL.md` at `.claude/skills/critic-refine/SKILL.md` for native Claude Code Skill discovery.
@@ -34,10 +34,10 @@ Codebase-grounded adversarial verification backed by targeted runtime tests and 
 4. **Cold-Context Review (`deep` mode, optional):** When `deep` is requested or >= 3 coupled files change, delegate review of the task and diff to an isolated sub-agent with zero prior drafting context (Claude Code `Agent` tool / Hermes `delegate_task`). If the host lacks isolated sub-agents, state `No sub-agent isolation available` instead of simulating it.
 
 ## Strict Verification Evidence Gate
-Respond in the user's language with confirmed findings, key trade-offs, `Checked & Cleared` vectors (omit re-printing files edited in place), and a **Verification Ledger**. When `hooks/verification_gate.py` is installed, final runtime attestation is enforced deterministically via SHA-256 hash-bound session telemetry (any post-test edit or trailing failure downgrades a prior pass to `STALE-PASS`); otherwise report ONLY observed session evidence:
+Respond in the user's language with confirmed findings, key trade-offs, `Checked & Cleared` vectors (omit re-printing files edited in place), and a **Verification Ledger**. When `hooks/verification_gate.py` is installed, final runtime attestation is enforced deterministically via SHA-256 hash-bound session telemetry (any post-test target edit downgrades a prior pass to `STALE-PASS`; any failing runtime check yields `FAILED (runtime)`); otherwise report ONLY observed session evidence:
 - `VERIFIED (runtime)` — exact runtime/test command run + checked files/paths + observed exit code `0` (`>= 1` test executed, no subsequent edits or failures).
-- `STALE-PASS` — an earlier runtime pass was invalidated by a subsequent target edit (SHA-256 mismatch) or failing test run; re-run tests to verify.
-- `FAILED (runtime)` — runtime/test command executed and exited non-zero with no passing run; fix failures and re-run.
+- `STALE-PASS` — an earlier runtime pass was invalidated by a subsequent target edit (SHA-256 mismatch, no subsequent failure); re-run tests to verify.
+- `FAILED (runtime)` — runtime/test command executed and exited non-zero (including a trailing failure after an earlier pass); fix failures and re-run.
 - `STATIC-ONLY` — exact linter, typechecker, or compiler command run + checked files/paths + observed exit code (never satisfies runtime verification).
 - `UNVERIFIED` — no valid execution observed; explicitly list untested assumptions and top production risks.
 
