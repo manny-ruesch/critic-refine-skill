@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency deterministic verification gate for critic-refine v4.0.
+"""Zero-dependency deterministic verification gate for critic-refine v4.1.
 
 Supports two execution modes using Python 3.10+ stdlib only:
 1. Standalone CLI wrapper:
@@ -33,9 +33,16 @@ sys.dont_write_bytecode = True
 
 VERIFIED_RUNTIME = "VERIFIED (runtime)"
 STALE_PASS = "STALE-PASS"
+FAILED_RUNTIME = "FAILED (runtime)"
 STATIC_ONLY = "STATIC-ONLY"
 UNVERIFIED = "UNVERIFIED"
-ALLOWED_VERDICTS = (VERIFIED_RUNTIME, STALE_PASS, STATIC_ONLY, UNVERIFIED)
+ALLOWED_VERDICTS = (
+    VERIFIED_RUNTIME,
+    STALE_PASS,
+    FAILED_RUNTIME,
+    STATIC_ONLY,
+    UNVERIFIED,
+)
 
 LEDGER_DIR_REL = PurePosixPath(".critic-refine") / "sessions"
 EXCLUDED_DIRS = frozenset(
@@ -80,7 +87,7 @@ SHELL_WRAPPER_NAMES = frozenset(
     }
 )
 PYTHON_EXE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)$")
-STATIC_RUNNERS = frozenset({"ruff", "mypy", "pyright", "flake8", "pylint", "bandit", "eslint", "tsc"})
+STATIC_RUNNERS = frozenset({"py_compile", "ruff", "mypy", "pyright", "flake8", "pylint", "bandit", "eslint", "tsc"})
 PYTEST_OPTIONS_WITH_VALUE = frozenset(
     {
         "-k",
@@ -340,6 +347,60 @@ def compute_target_hashes(repo_root: Path, targets: list[str]) -> dict[str, str]
     for rel in sorted(set(targets)):
         hashes[rel] = hash_file_sha256(repo_root / rel)
     return hashes
+
+
+def _fallback_targets_from_covered(repo_root: Path, covered_paths: list[str]) -> list[str]:
+    """Resolve existing repo-local non-excluded files from covered_paths for non-Git fallback hashing."""
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw in covered_paths:
+        rel = normalize_rel_path(raw, repo_root)
+        if rel and not _is_excluded_rel(rel) and (repo_root / rel).is_file() and rel not in seen:
+            seen.add(rel)
+            resolved.append(rel)
+    return sorted(resolved)
+
+
+def _discover_repo_test_py_files(repo_root: Path) -> list[str]:
+    """Discover repo-local Python test files for AST coverage fallback in non-Git full-suite runs."""
+    root_resolved = repo_root.resolve()
+    found: list[str] = []
+    for py_file in sorted(root_resolved.rglob("*.py")):
+        rel = normalize_rel_path(py_file, root_resolved)
+        if not rel or _is_excluded_rel(rel):
+            continue
+        if is_test_file(rel):
+            found.append(rel)
+    return found
+
+
+def _extract_fallback_targets_from_events(repo_root: Path, events: list[dict[str, Any]]) -> list[str]:
+    """Extract normalized target paths from the latest passing event's recorded target_hashes."""
+    root_resolved = repo_root.resolve()
+    for preferred_kind in ("runtime", "static"):
+        for ev in reversed(events):
+            if ev.get("command_kind") != preferred_kind:
+                continue
+            if ev.get("accepted", True) is not True:
+                continue
+            if ev.get("exit_code") != 0 or ev.get("mutated_during_run") is True:
+                continue
+            if preferred_kind == "runtime":
+                tests_run = ev.get("tests_run")
+                if ev.get("passed") is False or not isinstance(tests_run, int) or tests_run < 1:
+                    continue
+            recorded = ev.get("target_hashes")
+            if isinstance(recorded, dict) and recorded:
+                resolved: list[str] = []
+                seen: set[str] = set()
+                for raw in recorded:
+                    rel = normalize_rel_path(str(raw), root_resolved)
+                    if rel and not _is_excluded_rel(rel) and rel not in seen:
+                        seen.add(rel)
+                        resolved.append(rel)
+                if resolved:
+                    return sorted(resolved)
+    return []
 
 
 def _scan_shell_metachars(command: str) -> tuple[list[str] | None, str | None]:
@@ -1213,6 +1274,8 @@ def evaluate_ledger_events(
     current_target_hashes: dict[str, str] | None = None,
     required_targets: list[str] | None = None,
     modified_test_files: list[str] | None = None,
+    *,
+    require_target_hashes: bool = True,
 ) -> dict[str, Any]:
     """Deterministic verification state machine shared by CLI, hooks, and v3 replay."""
     if required_targets is None:
@@ -1227,6 +1290,7 @@ def evaluate_ledger_events(
 
     runtime_indices: list[int] = []
     passing_runtime_indices: list[int] = []
+    failed_runtime_indices: list[int] = []
     static_indices: list[int] = []
     passing_static_indices: list[int] = []
 
@@ -1240,6 +1304,7 @@ def evaluate_ledger_events(
         if kind == "runtime":
             runtime_indices.append(idx)
             passed_flag = ev.get("passed")
+            is_zero_tests_no_run = (tests_run == 0) and (exit_code in (0, 5))
             is_pass = (
                 accepted
                 and exit_code == 0
@@ -1251,6 +1316,8 @@ def evaluate_ledger_events(
             )
             if is_pass:
                 passing_runtime_indices.append(idx)
+            elif accepted and exit_code is not None and exit_code != 0 and not is_zero_tests_no_run:
+                failed_runtime_indices.append(idx)
         elif kind == "static":
             static_indices.append(idx)
             is_static_pass = (
@@ -1296,25 +1363,50 @@ def evaluate_ledger_events(
             base_result["reason"] = "trailing_runtime_failure_after_pass"
             return base_result
 
-        # Check SHA-256 invariance for all required targets when hashes are available.
-        if current_target_hashes is not None and required_targets:
-            recorded_hashes = last_pass_ev.get("target_hashes") or {}
-            stale_files = [
-                t
-                for t in required_targets
-                if t not in recorded_hashes or recorded_hashes.get(t) != current_target_hashes.get(t)
-            ]
-            if stale_files:
-                base_result["verdict"] = STALE_PASS
-                base_result["reason"] = "target_hash_changed_after_pass"
-                base_result["stale_files"] = stale_files
+        recorded_hashes = last_pass_ev.get("target_hashes")
+
+        # Hard fail-closed invariant: NEVER grant VERIFIED (runtime) with empty target_hashes.
+        if require_target_hashes:
+            if not isinstance(recorded_hashes, dict) or not recorded_hashes:
+                base_result["verdict"] = UNVERIFIED
+                base_result["reason"] = "empty_target_hashes"
                 return base_result
+            if current_target_hashes is not None and not current_target_hashes:
+                base_result["verdict"] = UNVERIFIED
+                base_result["reason"] = "empty_target_hashes"
+                return base_result
+
+        # Check SHA-256 invariance for all required targets (or recorded targets) when hashes are available.
+        if current_target_hashes is not None:
+            targets_to_check = (
+                required_targets
+                if required_targets
+                else (sorted(recorded_hashes.keys()) if isinstance(recorded_hashes, dict) else [])
+            )
+            if targets_to_check:
+                rec_map = recorded_hashes if isinstance(recorded_hashes, dict) else {}
+                stale_files = [
+                    t
+                    for t in targets_to_check
+                    if t not in rec_map or rec_map.get(t) != current_target_hashes.get(t)
+                ]
+                if stale_files:
+                    base_result["verdict"] = STALE_PASS
+                    base_result["reason"] = "target_hash_changed_after_pass"
+                    base_result["stale_files"] = stale_files
+                    return base_result
 
         base_result["verdict"] = VERIFIED_RUNTIME
         base_result["reason"] = "runtime_verified"
         return base_result
 
-    # No passing runtime run covering required targets: check non-stale static-only evidence.
+    # No passing runtime check occurred; promote observed runtime test failures to FAILED (runtime).
+    if failed_runtime_indices:
+        base_result["verdict"] = FAILED_RUNTIME
+        base_result["reason"] = "runtime_nonzero_exit"
+        return base_result
+
+    # No runtime check passed or failed: check non-stale static-only evidence.
     if passing_static_indices:
         last_static_idx = passing_static_indices[-1]
         last_static_ev = events[last_static_idx]
@@ -1346,10 +1438,10 @@ def evaluate_ledger_events(
         base_result["reason"] = "command_rejected_anti_bypass"
     elif runtime_indices:
         last_rt = events[runtime_indices[-1]]
-        if last_rt.get("exit_code") != 0:
-            base_result["reason"] = "runtime_nonzero_exit"
-        elif not isinstance(last_rt.get("tests_run"), int) or (last_rt.get("tests_run") or 0) < 1:
+        if not isinstance(last_rt.get("tests_run"), int) or (last_rt.get("tests_run") or 0) < 1:
             base_result["reason"] = "zero_tests_run"
+        elif last_rt.get("exit_code") != 0:
+            base_result["reason"] = "runtime_nonzero_exit"
         elif not _event_covers_targets(last_rt, required_targets):
             base_result["reason"] = "targets_not_covered"
         else:
@@ -1416,7 +1508,7 @@ def evaluate_v3_record(record: dict[str, Any]) -> dict[str, Any]:
                 "accepted": cls["allowed"],
                 "exit_code": exit_code,
                 "passed": passed,
-                "tests_run": 1 if (passed and exit_code == 0) else 0,
+                "tests_run": 1 if (passed and exit_code == 0) else (None if (exit_code is not None and exit_code != 0) else 0),
                 "covered_paths": checked_paths,
                 "full_suite_coverage": False,
                 "target_hashes": None,
@@ -1428,6 +1520,7 @@ def evaluate_v3_record(record: dict[str, Any]) -> dict[str, Any]:
         ledger_events,
         current_target_hashes=None,
         required_targets=["solution.py"],
+        require_target_hashes=False,
     )
 
     verdict = res["verdict"]
@@ -1582,7 +1675,15 @@ def record_command(
             full_suite_cov = False
         elif cls["runner"] in {"pytest", "unittest"}:
             if cls["full_suite"]:
-                covered_paths = sorted(set(post_targets))
+                if post_targets:
+                    covered_paths = sorted(set(post_targets))
+                else:
+                    test_seeds = _discover_repo_test_py_files(root)
+                    covered_paths = (
+                        compute_ast_coverage(root, test_seeds, cls.get("discover_meta"))
+                        if test_seeds
+                        else []
+                    )
                 full_suite_cov = True
             else:
                 covered_paths = compute_ast_coverage(root, cls["target_args"], cls.get("discover_meta"))
@@ -1603,6 +1704,10 @@ def record_command(
     else:
         covered_paths = _expand_static_covered_paths(root, cls["target_args"], cls["full_suite"], post_targets)
         full_suite_cov = bool(cls["full_suite"])
+
+    if not post_hashes and covered_paths:
+        fallback_targets = _fallback_targets_from_covered(root, covered_paths)
+        post_hashes = compute_target_hashes(root, fallback_targets)
 
     event = {
         "timestamp": utc_now_iso(),
@@ -1638,9 +1743,12 @@ def verify_session(
     root = repo_root.resolve()
     ledger_path = get_ledger_path(root, session_id)
     events = read_ledger_events(ledger_path)
-    targets = resolve_targets(root, explicit_targets)
+    resolved_targets = resolve_targets(root, explicit_targets)
+    targets = resolved_targets
+    if not targets and not explicit_targets:
+        targets = _extract_fallback_targets_from_events(root, events)
     current_hashes = compute_target_hashes(root, targets)
-    modified_tests = detect_modified_test_files(root, targets)
+    modified_tests = detect_modified_test_files(root, resolved_targets)
 
     result = evaluate_ledger_events(
         events,
@@ -1717,7 +1825,13 @@ def handle_post_tool_use_payload(payload: dict[str, Any], repo_root_override: Pa
 
     if cls["kind"] == "runtime":
         if cls["full_suite"]:
-            covered_paths = sorted(set(targets))
+            if targets:
+                covered_paths = sorted(set(targets))
+            elif cls["runner"] in {"pytest", "unittest"}:
+                test_seeds = _discover_repo_test_py_files(root)
+                covered_paths = compute_ast_coverage(root, test_seeds, cls.get("discover_meta")) if test_seeds else []
+            else:
+                covered_paths = []
             full_suite_cov = True
         elif cls["runner"] in {"pytest", "unittest"}:
             covered_paths = compute_ast_coverage(root, cls["target_args"], cls.get("discover_meta"))
@@ -1734,6 +1848,10 @@ def handle_post_tool_use_payload(payload: dict[str, Any], repo_root_override: Pa
     else:
         covered_paths = _expand_static_covered_paths(root, cls["target_args"], cls["full_suite"], targets)
         full_suite_cov = bool(cls["full_suite"])
+
+    if not current_hashes and covered_paths:
+        fallback_targets = _fallback_targets_from_covered(root, covered_paths)
+        current_hashes = compute_target_hashes(root, fallback_targets)
 
     event = {
         "timestamp": utc_now_iso(),
@@ -1842,7 +1960,7 @@ def _read_stdin_json() -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="verification_gate.py",
-        description="Deterministic verification gate CLI and Claude Code hook for critic-refine v4.0.",
+        description="Deterministic verification gate CLI and Claude Code hook for critic-refine v4.1.",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 

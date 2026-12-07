@@ -1,15 +1,15 @@
-# Critic-Refine Skill (v4.0.0)
+# Critic-Refine Skill (v4.1.0)
 
-> **A hash-bound deterministic verification gate (`hooks/verification_gate.py`) + lean 36-line adversarial verification skill + zero-dependency multi-file canary benchmark (`benchmarks/`).** `critic-refine` v4.0.0 moves runtime verification enforcement out of prompt prose into SHA-256 session telemetry (`VERIFIED (runtime)` | `STALE-PASS` | `STATIC-ONLY` | `UNVERIFIED`) for **Claude Code**, **Cursor**, **Hermes**, **OpenCode**, and standalone CI pipelines.
+> **A hash-bound deterministic verification gate (`hooks/verification_gate.py`) + lean 37-line adversarial verification skill + zero-dependency multi-file canary benchmark (`benchmarks/`).** `critic-refine` v4.1.0 moves runtime verification enforcement out of prompt prose into fail-closed SHA-256 session telemetry (`VERIFIED (runtime)` | `STALE-PASS` | `FAILED (runtime)` | `STATIC-ONLY` | `UNVERIFIED`) for **Claude Code**, **Cursor**, **Hermes**, **OpenCode**, and standalone CI pipelines.
 
-[![Version](https://img.shields.io/badge/version-4.0.0-amber.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.1.0-amber.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-stone.svg)](LICENSE)
 [![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Cursor%20%7C%20Hermes%20%7C%20OpenCode-bronze.svg)](SKILL.md)
 [![CI](https://github.com/manny-ruesch/critic-refine-skill/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 
 ![Critic-Refine Architecture Schema](cover.png)
 
-**Zero-dependency & empirically audited:** Canonical 36-line [`SKILL.md`](SKILL.md) syncs deterministically into harness adapters via [`scripts/build_adapters.py`](scripts/build_adapters.py) and [`scripts/validate_skill.py`](scripts/validate_skill.py) ([CI-verified](.github/workflows/ci.yml) on Linux and Windows, Python 3.10 & 3.12). Pre-registered architecture and falsification criteria live in [`docs/V4_SPEC.md`](docs/V4_SPEC.md); full zero-spin `v4.0.0` empirical findings live in [`benchmarks/REPORT_V4.md`](benchmarks/REPORT_V4.md) (historical `v2.x` & `v3.0.0` results in [`benchmarks/REPORT.md`](benchmarks/REPORT.md)).
+**Zero-dependency & empirically audited:** Canonical 37-line [`SKILL.md`](SKILL.md) syncs deterministically into harness adapters via [`scripts/build_adapters.py`](scripts/build_adapters.py) and [`scripts/validate_skill.py`](scripts/validate_skill.py) ([CI-verified](.github/workflows/ci.yml) on Linux and Windows, Python 3.10 & 3.12). Pre-registered architecture and falsification criteria live in [`docs/V4_SPEC.md`](docs/V4_SPEC.md); full zero-spin `v4.0.0` empirical findings live in [`benchmarks/REPORT_V4.md`](benchmarks/REPORT_V4.md) (historical `v2.x` & `v3.0.0` results in [`benchmarks/REPORT.md`](benchmarks/REPORT.md)).
 
 ---
 
@@ -17,9 +17,9 @@
 
 Prompt prose alone cannot stop coding agents from claiming `VERIFIED (runtime)` after editing a file post-test or ignoring a trailing failure (`25.0%` false claims even with `SKILL.md` v4.0 in live runs). [`hooks/verification_gate.py`](hooks/verification_gate.py) enforces verification deterministically with Python 3.10+ stdlib only:
 
-- **4 Deterministic States:** `VERIFIED (runtime)` · `STALE-PASS` · `STATIC-ONLY` · `UNVERIFIED`.
-- **SHA-256 Anti-Stale-Pass Binding:** Hashes modified tracked files and untracked non-ignored files (`rb`, POSIX relative paths). Editing even 1 byte after a green test downgrades the verdict to `STALE-PASS`.
-- **Anti-Bypass Command Parsing & Transitive Coverage:** Rejects shell-chaining tricks (`|| true`, `; true`, subshells, `echo "pytest ..."`), rejects `Ran 0 tests`, caps static tools (`ruff`/`mypy`/`pyright`/`flake8`) at `STATIC-ONLY`, verifies transitive target coverage (Python AST import closure in Hook mode, live `sys.modules` bootstrap tracker in CLI `record` mode), isolates session ledgers in `.critic-refine/sessions/<session_id>.jsonl`, and flags modified test files.
+- **5 Deterministic States:** `VERIFIED (runtime)` · `STALE-PASS` · `FAILED (runtime)` · `STATIC-ONLY` · `UNVERIFIED` — separating observed runtime test failures (`FAILED (runtime)`) from missing/invalid evidence (`UNVERIFIED`).
+- **Fail-Closed SHA-256 Anti-Stale-Pass Binding (Git & Non-Git):** Hashes modified tracked files and untracked non-ignored files (`rb`, POSIX relative paths). Outside Git (or when no explicit `--targets` or modified files exist), automatically falls back to hashing all repo-local `covered_paths` (`sys.modules` in `record` mode; AST import closure in `post-tool-use` mode) and **never** grants `VERIFIED (runtime)` on empty `target_hashes` (fails closed to `UNVERIFIED` / `empty_target_hashes`). Editing even 1 byte after a green test downgrades the verdict to `STALE-PASS`.
+- **Anti-Bypass Command Parsing & Transitive Coverage:** Rejects shell-chaining tricks (`|| true`, `; true`, subshells, `echo "pytest ..."`), rejects `Ran 0 tests`, caps static tools (`py_compile`/`ruff`/`mypy`/`pyright`/`flake8`) at `STATIC-ONLY`, verifies transitive target coverage (Python AST import closure in Hook mode, live `sys.modules` bootstrap tracker in CLI `record` mode), isolates session ledgers in `.critic-refine/sessions/<session_id>.jsonl`, and flags modified test files.
 
 ### Quickstart A — Claude Code Hooks (`PostToolUse` + `Stop --strict`)
 
@@ -86,9 +86,9 @@ Pre-registered protocol: [`docs/V4_SPEC.md`](docs/V4_SPEC.md) · Full report & f
 
 ---
 
-## Lean 36-Line Skill (`SKILL.md` v4.0.0) & When to Use
+## Lean 37-Line Skill (`SKILL.md` v4.1.0) & When to Use
 
-[`SKILL.md`](SKILL.md) remains strictly concise (`36` lines, zero persona theater, zero `/100` scoring) and enforces four disciplines: **Codebase Grounding**, **Contract Preservation**, tool-first **Adversarial Verification (`Checked & Cleared`)**, and the 4-state **Strict Verification Evidence Gate** backed by `hooks/verification_gate.py`.
+[`SKILL.md`](SKILL.md) remains strictly concise (`37` lines, zero persona theater, zero `/100` scoring) and enforces four disciplines: **Codebase Grounding**, **Contract Preservation**, tool-first **Adversarial Verification (`Checked & Cleared`)**, and the 5-state **Strict Verification Evidence Gate** backed by `hooks/verification_gate.py`.
 
 | Task Type | Trigger `critic-refine`? | Why |
 |---|---|---|
