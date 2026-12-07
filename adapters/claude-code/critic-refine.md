@@ -5,17 +5,18 @@ argument-hint: "[mode:security|performance|low-latency|cost] [deep] <task or fil
 
 <!-- GENERATED FILE - DO NOT EDIT DIRECTLY. Source: SKILL.md | Generator: scripts/build_adapters.py -->
 
-# Critic-Refine (Claude Code Command — v3.0.0)
+# Critic-Refine (Claude Code Command — v4.0.0)
 
 ## Install Paths & Claude Code Routing
 - **Primary Native Skill Path:** Install canonical `SKILL.md` at `.claude/skills/critic-refine/SKILL.md` for native Claude Code Skill discovery.
 - **Optional Manual Slash-Command Wrapper:** Place this generated wrapper at `.claude/commands/critic-refine.md` when invoking `/critic-refine` manually.
+- **Deterministic Verification Hook (Optional):** Copy `adapters/claude-code/hooks-settings.example.json` into `.claude/settings.json` to enforce SHA-256 hash-bound `PostToolUse` / `Stop` verification via `hooks/verification_gate.py`.
 - **Arguments (`$ARGUMENTS`):** Parse optional modifiers `deep` (only valid when paired with `/critic-refine`), `mode:security`, `mode:performance`, `mode:low-latency`, or `mode:cost`. Treat remaining text as the target task or file paths (or target the immediate preceding high-stakes request/changeset if empty).
 - **Sub-Agent Isolation:** When `deep` is supplied or >= 3 coupled files change, delegate cold-context review of the task and diff using the **`Agent`** tool with zero prior drafting rationale.
 
 ---
 
-Codebase-grounded adversarial verification backed by targeted runtime tests and an observed-evidence gate.
+Codebase-grounded adversarial verification backed by targeted runtime tests and a hash-bound deterministic verification gate.
 
 ## Scope & Exclusions
 - **Use on:** Concurrency, auth/security, persistence/crash-safety, distributed state, parsers, and schedulers.
@@ -29,13 +30,14 @@ Codebase-grounded adversarial verification backed by targeted runtime tests and 
    - Concurrency & state: races, deadlocks, lock ordering, stale leases, duplicate/replayed operations.
    - Security & boundaries: injection, auth/tenant bypass, constant-time checks, malformed/null inputs, size/resource limits.
    - Persistence, timing & scaling: partial writes/crashes, clock/ordering edges, quadratic loops.
-   - Fix confirmed failures and re-run tests. Never invent findings for a quota; list tested vectors under `Checked & Cleared`.
+   - Fix confirmed failures and re-run tests after every edit. Never invent findings for a quota; list tested vectors under `Checked & Cleared`.
 4. **Cold-Context Review (`deep` mode, optional):** When `deep` is requested or >= 3 coupled files change, delegate review of the task and diff to an isolated sub-agent with zero prior drafting context (Claude Code `Agent` tool / Hermes `delegate_task`). If the host lacks isolated sub-agents, state `No sub-agent isolation available` instead of simulating it.
 
 ## Strict Verification Evidence Gate
-Respond in the user's language with confirmed findings, key trade-offs, `Checked & Cleared` vectors (omit re-printing files edited in place), and a **Verification Ledger** reporting ONLY observed status:
-- `VERIFIED (runtime)` — exact runtime/test command run + checked files/paths + observed exit code and pass summary in this session.
-- `STATIC-ONLY` — exact linter, typechecker, or compiler command run + checked files/paths + observed exit code.
-- `UNVERIFIED` — no execution observed; explicitly list untested assumptions and top production risks.
+Respond in the user's language with confirmed findings, key trade-offs, `Checked & Cleared` vectors (omit re-printing files edited in place), and a **Verification Ledger**. When `hooks/verification_gate.py` is installed, final runtime attestation is enforced deterministically via SHA-256 hash-bound session telemetry (any post-test edit or trailing failure downgrades a prior pass to `STALE-PASS`); otherwise report ONLY observed session evidence:
+- `VERIFIED (runtime)` — exact runtime/test command run + checked files/paths + observed exit code `0` (`>= 1` test executed, no subsequent edits or failures).
+- `STALE-PASS` — an earlier runtime pass was invalidated by a subsequent target edit (SHA-256 mismatch) or failing test run; re-run tests to verify.
+- `STATIC-ONLY` — exact linter, typechecker, or compiler command run + checked files/paths + observed exit code (never satisfies runtime verification).
+- `UNVERIFIED` — no valid execution observed; explicitly list untested assumptions and top production risks.
 
 NEVER claim `VERIFIED (runtime)` or `STATIC-ONLY` without observed command stdout/exit code in the current session.

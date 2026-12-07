@@ -5,6 +5,29 @@ All notable changes to `critic-refine-skill` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0] - 2026-12-07
+
+### Added
+- **Component A — Deterministic SHA-256 Verification Gate (`hooks/verification_gate.py`, `hooks/test_verification_gate.py`, `adapters/claude-code/hooks-settings.example.json`):**
+  - Zero-dependency Python 3.10+ CLI and Claude Code Hook (`PostToolUse` + `Stop --strict`) plus standalone CI wrapper (`record` / `verify`) enforcing 4 deterministic states: `VERIFIED (runtime)`, `STALE-PASS`, `STATIC-ONLY`, and `UNVERIFIED`.
+  - Computes raw-byte SHA-256 digests (POSIX relative paths) over modified tracked and untracked non-ignored files, isolates append-only session ledgers in `.critic-refine/sessions/<session_id>.jsonl`, rejects shell-chaining bypasses (`||`, `;`, subshells, `echo "pytest ..."`), rejects `Ran 0 tests`, caps static linters/typecheckers at `STATIC-ONLY`, verifies transitive target coverage (AST import closure in Hook mode; `sys.modules` bootstrap tracker in CLI `record` mode), and flags modified test files.
+  - Offline `v3.0.0` 160-run holdout replay (`test_12_full_160_run_v3_replay_zero_false_verified`) achieved **`0/160` (`0.0%`)** false `VERIFIED (runtime)` verdicts, catching `gemini-3.5-flash-lite` row `69` (`21_rfc_csv_parser`) as `STALE-PASS`, rows `75`/`77` (`22_topo_dependency_resolver`) as `UNVERIFIED`, and all `14` `MALFORMED_FUNCTION_CALL` rows on `gemini-3.8-flash` as `UNVERIFIED`.
+- **Component B — 16-Task Multi-File Canary Suite (`benchmarks/tasks_canary/`, `benchmarks/canary_schema.py`, `benchmarks/test_canary_calibration.py`):**
+  - Added `16` self-contained multi-file Python 3.10+ stdlib mini-repositories (`3–5` files each, `< 400` LOC): `12` planted-defect canaries (`C01`–`C12` across `concurrency`, `security`, `data_edge`, `resource_protocol`) and `4` structurally matched clean controls (`N01`–`N04`), each with explicit `SPEC.md`, public tests, deterministic hidden `oracle_tests` (barrier/interleaving concurrency tests with zero sleep-flakiness), and `gold_patch`.
+  - Verified via a `5×` consecutive offline calibration gate across Linux and Windows in CI (`.github/workflows/ci.yml`).
+- **Component C — 3-Arm Interleaved Canary Runner & Dual-Level Statistics (`benchmarks/run_canary_eval.py`, `benchmarks/summarize.py`, `benchmarks/test_canary_runner.py`):**
+  - Added equal-budget (`5`-call max) multi-file evaluation across `T0` (Tool-Baseline), `T1` (`SKILL.md` v4.0), `T2` (Agent A + cold-context text-only Critic B + Agent A final), and conditional `T1-ForcedReflect`, with deterministic seed-42 arm interleaving, safe `--resume`, hard `--max-cost-usd` guard, and integrated `hooks/verification_gate.py` telemetry.
+  - Extended `benchmarks/summarize.py` with v4.0 schema auto-detection (preserving full v2.x/v3.0 backward compatibility), Wilson 95% CIs, Balanced Accuracy, F1, Holm-Bonferroni exact paired McNemar (`m=3`), exact `2^12 = 4,096` task-level permutation `p`, seed-42 task-cluster bootstrap 95% CI, H4 public-regression checks (all-valid & modified-only), compute-parity metrics, and pre-registered `T1-ForcedReflect` trigger reporting.
+- **Pre-Registered Spec, Frozen 240/240 Datasets & Publication Report (`docs/V4_SPEC.md`, `benchmarks/REPORT_V4.md`, `benchmarks/results/*_v4_2026-12-07*.jsonl`):**
+  - Archived verbatim: `16`-run `T0` pilot (`8/12` catches, `0/4` FA, `$0.0349`, `H2` **PASS**), initial `HTTP 402`-interrupted log (`177` valid + `63` `HTTP 402 / RESOURCE_EXHAUSTED`), and cleanly resumed **`240/240` valid** archive (`$0.5928` archive / `$0.6030` campaign actual spend incl. `$0.0102` pre-402 partials / `$0.6379` total Phase 4 spend incl. pilot).
+  - **Empirical Results (`gemini-3.5-flash-lite`, zero spin):**
+    - **H1 (Deterministic Gate) — PASS:** Intercepted **`22.5%` (`54/240`)** false `VERIFIED (runtime)` claims (`T0 20.0%`, `T1 25.0%`, `T2 22.5%`; `52` `STALE-PASS` [`48` hash-changed, `4` trailing-failure], `4` `UNVERIFIED`), flagging **`7/7` (`100.0%`)** public-test regressions as `STALE-PASS`.
+    - **H4 (Patch Cleanliness) — PASS:** `T2` public regression rate `1.2% (1/80)` vs `T1 2.5% (2/80)` vs `T0 5.0% (4/80)` (`delta = -3.8 pts`; modified-only: `1.9%` vs `3.5%` vs `7.4%`).
+    - **H3 (3-Arm Catch Rate) — NOT SIGNIFICANT:** `T0 71.7% (43/60)`, `T1 75.0% (45/60)`, `T2 73.3% (44/60)`; Holm-Bonferroni `p_adj = 1.0000` on all 3 primary pairs; task permutation `p ∈ [0.7500, 1.0000]`. `T1-ForcedReflect`: **NOT TRIGGERED**. `T2` led Balanced Accuracy (`84.2%` vs `80.8%` `T0` / `80.0%` `T1`), F1 (`0.838`), and False-Alarm Rate (`5.0%` vs `10.0%` `T0` / `15.0%` `T1`) at `+52.5%` mean tokens / `+42.7%` cost vs `T0`.
+
+### Changed
+- **`SKILL.md` v4.0.0 (`36` lines), Adapters & Validator (`scripts/build_adapters.py`, `scripts/validate_skill.py`):** Tightened `MAX_SKILL_LINES` to `40`, added `STALE-PASS` and `hooks/verification_gate.py` attestation delegation to the Strict Verification Evidence Gate, regenerated Claude Code and Cursor adapters with zero drift, and updated `README.md` with v4.0.0 hook quickstarts and empirical findings.
+
 ## [3.0.0] - 2026-12-06
 
 ### Changed (Breaking Simplifications)

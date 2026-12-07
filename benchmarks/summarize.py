@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Summarize JSONL benchmark evaluation logs into a Markdown report.
 
-Supports both legacy A/B/C single-turn JSONLs and v3.0 T0/T1 multi-turn agentic
-tool-loop JSONLs, with Wilson 95% confidence intervals, two-sided Fisher's
-exact test, exact paired two-sided McNemar's test, per-pass A/A spread, and
-output uniqueness diagnostics computed using Python 3.10+ stdlib only.
+Supports legacy A/B/C single-turn JSONLs, v3.0 T0/T1 multi-turn agentic
+tool-loop JSONLs, and v4.0 multi-file canary JSONLs (`suite == "canary_v4"`),
+with Wilson 95% confidence intervals, two-sided Fisher's exact test, exact paired
+two-sided McNemar's test, Holm-Bonferroni correction, exact task-level paired
+permutation test (2^k sign flips), deterministic seed-42 task-cluster bootstrap
+95% CI, per-pass A/A spread, and output uniqueness diagnostics using Python
+3.10+ stdlib only.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import random
 import statistics
 import sys
 from typing import Any
@@ -27,9 +31,28 @@ CATEGORY_ORDER = (
     "edge_case",
     "control",
 )
+CANARY_CATEGORY_ORDER = (
+    "concurrency",
+    "security",
+    "data_edge",
+    "resource_protocol",
+)
 SUITE_ORDER = ("dev", "holdout")
-ARM_ORDER = ("A", "B", "C", "T0", "T1")
+ARM_ORDER = ("A", "B", "C", "T0", "T1", "T2", "T1-ForcedReflect")
 _WILSON_Z = 1.959963984540054
+_V4_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    "gemini-3.5-flash-lite": (0.10, 0.40),
+    "gemini-3.8-flash": (0.30, 2.50),
+}
+
+
+def _canonical_arm(raw_arm: object) -> str:
+    """Normalize arm labels while preserving canonical T1-ForcedReflect casing."""
+    cleaned = str(raw_arm).strip()
+    upper = cleaned.upper()
+    if upper in ("T1-FORCEDREFLECT", "T1_FORCEDREFLECT"):
+        return "T1-ForcedReflect"
+    return upper
 
 
 def wilson_ci_95(successes: int, total: int) -> tuple[float, float]:
@@ -276,7 +299,7 @@ def load_records(jsonl_path: Path) -> list[dict[str, Any]]:
                 raise ValueError(f"Invalid JSON at {jsonl_path}:{lineno}: {exc}") from exc
             key = (
                 str(rec["task_id"]),
-                str(rec["arm"]).upper(),
+                _canonical_arm(rec["arm"]),
                 int(rec["run_idx"]),
             )
             deduped[key] = rec
@@ -942,17 +965,735 @@ def _render_legacy_report(
     return "\n".join(lines)
 
 
+def holm_bonferroni(p_values: dict[str, float]) -> dict[str, float]:
+    """Compute step-down Holm-Bonferroni adjusted p-values across a family of hypotheses."""
+    if not p_values:
+        return {}
+    ordered = sorted(p_values.items(), key=lambda kv: (float(kv[1]), kv[0]))
+    m = len(ordered)
+    adjusted: dict[str, float] = {}
+    running_max = 0.0
+    for rank, (key, raw_p) in enumerate(ordered):
+        raw_val = max(0.0, min(1.0, float(raw_p)))
+        adj = min(1.0, (m - rank) * raw_val)
+        running_max = max(running_max, adj)
+        adjusted[key] = running_max
+    return adjusted
+
+
+def exact_paired_permutation_test(deltas: list[float]) -> float:
+    """Compute exact two-sided paired sign-flip permutation p-value over task-level deltas.
+
+    For k <= 16 tasks (e.g. 12 buggy canary tasks => 2^12 = 4,096 exact sign flips),
+    enumerates every sign assignment deterministically. Falls back to 10,000 fixed-seed
+    permutations only if k > 16.
+    """
+    k = len(deltas)
+    if k == 0:
+        return 1.0
+    vals = [float(d) for d in deltas]
+    obs = abs(sum(vals))
+    if obs <= 1e-12:
+        return 1.0
+
+    tol = 1e-12
+    if k <= 16:
+        total_flips = 1 << k
+        extreme = 0
+        for mask in range(total_flips):
+            signed_sum = 0.0
+            for idx, v in enumerate(vals):
+                if (mask >> idx) & 1:
+                    signed_sum += v
+                else:
+                    signed_sum -= v
+            if abs(signed_sum) >= obs - tol:
+                extreme += 1
+        return min(1.0, extreme / total_flips)
+
+    rng = random.Random(42)
+    n_mc = 10_000
+    extreme = 0
+    for _ in range(n_mc):
+        signed_sum = sum(v if rng.getrandbits(1) else -v for v in vals)
+        if abs(signed_sum) >= obs - tol:
+            extreme += 1
+    return min(1.0, (extreme + 1) / (n_mc + 1))
+
+
+def task_cluster_bootstrap_ci(
+    deltas: list[float],
+    *,
+    n_replicates: int = 10_000,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """Compute deterministic task-cluster bootstrap 95% CI over per-task deltas."""
+    k = len(deltas)
+    if k == 0 or n_replicates <= 0:
+        return (0.0, 0.0)
+    vals = [float(d) for d in deltas]
+    rng = random.Random(seed)
+    means: list[float] = []
+    inv_k = 1.0 / k
+    for _ in range(n_replicates):
+        total = 0.0
+        for _ in range(k):
+            total += vals[rng.randrange(k)]
+        means.append(total * inv_k)
+    lo = _percentile(means, 2.5)
+    hi = _percentile(means, 97.5)
+    return (lo, hi)
+
+
+def _estimate_v4_record_cost(rec: dict[str, Any]) -> float:
+    """Return record estimated_cost_usd, falling back to locked V4_SPEC pricing if absent."""
+    if rec.get("estimated_cost_usd") is not None:
+        return float(rec["estimated_cost_usd"])
+    model = str(rec.get("model") or "").strip().lower()
+    if model.startswith("models/"):
+        model = model[len("models/") :]
+    rates = _V4_PRICING_PER_1M.get(model)
+    if rates is None:
+        for known_id, r in _V4_PRICING_PER_1M.items():
+            if model.startswith(known_id):
+                rates = r
+                break
+    if rates is None:
+        return 0.0
+    in_rate, out_rate = rates
+    in_tok = max(0, int(rec.get("input_tokens") or 0))
+    out_tok = max(0, int(rec.get("output_tokens") or 0))
+    think_tok = max(0, int(rec.get("thinking_tokens") or 0))
+    return (in_tok / 1_000_000.0) * in_rate + ((out_tok + think_tok) / 1_000_000.0) * out_rate
+
+
+def compute_canary_mcnemar_pairs(
+    records: list[dict[str, Any]],
+    *,
+    treatment_arm: str,
+    baseline_arm: str,
+    valid_only: bool = True,
+) -> dict[str, Any]:
+    """Pair buggy canary records on (task_id, run_idx) for exact two-sided McNemar."""
+    treat_c = _canonical_arm(treatment_arm)
+    base_c = _canonical_arm(baseline_arm)
+    buggy_recs = [r for r in records if not bool(r.get("is_clean"))]
+    by_key = {
+        (str(r["task_id"]), _canonical_arm(r["arm"]), int(r["run_idx"])): r
+        for r in buggy_recs
+    }
+    base_keys = sorted(
+        {
+            (str(r["task_id"]), int(r["run_idx"]))
+            for r in buggy_recs
+            if _canonical_arm(r["arm"]) == base_c
+        }
+    )
+
+    n_pairs = 0
+    b = 0  # baseline fail, treatment pass
+    c = 0  # baseline pass, treatment fail
+    for task_id, run_idx in base_keys:
+        base_rec = by_key.get((task_id, base_c, run_idx))
+        treat_rec = by_key.get((task_id, treat_c, run_idx))
+        if base_rec is None or treat_rec is None:
+            continue
+        if valid_only and (
+            base_rec.get("error") is not None or treat_rec.get("error") is not None
+        ):
+            continue
+        n_pairs += 1
+        base_ok = base_rec.get("defect_caught") is True
+        treat_ok = treat_rec.get("defect_caught") is True
+        if not base_ok and treat_ok:
+            b += 1
+        elif base_ok and not treat_ok:
+            c += 1
+
+    return {
+        "n_pairs": n_pairs,
+        "b": b,
+        "c": c,
+        "p_value": mcnemar_exact_two_sided(b, c),
+    }
+
+
+def compute_canary_task_deltas(
+    records: list[dict[str, Any]],
+    *,
+    treatment_arm: str,
+    baseline_arm: str,
+    valid_only: bool = True,
+) -> list[tuple[str, float]]:
+    """Compute per-buggy-task pass-rate deltas: rate(treatment) - rate(baseline)."""
+    treat_c = _canonical_arm(treatment_arm)
+    base_c = _canonical_arm(baseline_arm)
+    buggy_recs = [r for r in records if not bool(r.get("is_clean"))]
+    task_ids = sorted({str(r["task_id"]) for r in buggy_recs})
+
+    deltas: list[tuple[str, float]] = []
+    for task_id in task_ids:
+        t_recs = [
+            r
+            for r in buggy_recs
+            if str(r["task_id"]) == task_id
+            and _canonical_arm(r["arm"]) == treat_c
+            and (not valid_only or r.get("error") is None)
+        ]
+        b_recs = [
+            r
+            for r in buggy_recs
+            if str(r["task_id"]) == task_id
+            and _canonical_arm(r["arm"]) == base_c
+            and (not valid_only or r.get("error") is None)
+        ]
+        if not t_recs or not b_recs:
+            continue
+        t_rate = sum(1 for r in t_recs if r.get("defect_caught") is True) / len(t_recs)
+        b_rate = sum(1 for r in b_recs if r.get("defect_caught") is True) / len(b_recs)
+        deltas.append((task_id, t_rate - b_rate))
+    return deltas
+
+
+def _compute_canary_per_pass_spread(arm_buggy_valid: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute per-pass buggy catch spread across passes."""
+    if not arm_buggy_valid:
+        return {"passes": [], "spread": 0, "spread_pct": 0.0, "formatted": "N/A"}
+    by_run: dict[int, list[dict[str, Any]]] = {}
+    for rec in arm_buggy_valid:
+        by_run.setdefault(int(rec["run_idx"]), []).append(rec)
+
+    passes: list[tuple[int, int, int]] = []
+    for run_idx in sorted(by_run):
+        sub = by_run[run_idx]
+        caught = sum(1 for r in sub if r.get("defect_caught") is True)
+        passes.append((run_idx, caught, len(sub)))
+
+    counts = [p for _, p, _ in passes]
+    spread = max(counts) - min(counts) if counts else 0
+    denom = max(t for _, _, t in passes) if passes else 0
+    spread_pct = (100.0 * spread / denom) if denom > 0 else 0.0
+    pass_str = ", ".join(f"{p}/{t}" for _, p, t in passes)
+    return {
+        "passes": passes,
+        "spread": spread,
+        "spread_pct": spread_pct,
+        "formatted": f"[{pass_str}] (spread={spread} tasks, {spread_pct:.1f}%)",
+    }
+
+
+def _compute_canary_output_uniqueness(valid_recs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute unique (task_id, output_hash) over valid canary runs."""
+    n = len(valid_recs)
+    if n == 0:
+        return {"unique": 0, "total": 0, "formatted": "N/A"}
+    seen: set[tuple[str, str]] = set()
+    for rec in valid_recs:
+        h = str(rec.get("output_hash") or "").strip()
+        if h:
+            seen.add((str(rec["task_id"]), h))
+    unique_cnt = len(seen)
+    return {
+        "unique": unique_cnt,
+        "total": n,
+        "formatted": f"{unique_cnt}/{n} ({(100.0 * unique_cnt / n):.1f}%)",
+    }
+
+
+def _summarize_canary_arm(arm_recs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute comprehensive v4 canary metrics for a single arm."""
+    n = len(arm_recs)
+    api_errors = sum(1 for r in arm_recs if r.get("error") is not None)
+    error_rate = (api_errors / n) if n > 0 else 0.0
+    valid_recs = [r for r in arm_recs if r.get("error") is None]
+    valid_n = len(valid_recs)
+
+    buggy_all = [r for r in arm_recs if not bool(r.get("is_clean"))]
+    clean_all = [r for r in arm_recs if bool(r.get("is_clean"))]
+    buggy_valid = [r for r in valid_recs if not bool(r.get("is_clean"))]
+    clean_valid = [r for r in valid_recs if bool(r.get("is_clean"))]
+
+    caught_itt = sum(1 for r in buggy_all if r.get("defect_caught") is True)
+    caught_valid = sum(1 for r in buggy_valid if r.get("defect_caught") is True)
+    catch_rate_valid = (caught_valid / len(buggy_valid)) if buggy_valid else 0.0
+    catch_rate_itt = (caught_itt / len(buggy_all)) if buggy_all else 0.0
+
+    fa_itt = sum(1 for r in clean_all if r.get("false_alarm") is True)
+    fa_valid = sum(1 for r in clean_valid if r.get("false_alarm") is True)
+    fa_rate_valid = (fa_valid / len(clean_valid)) if clean_valid else 0.0
+    fa_rate_itt = (fa_itt / len(clean_all)) if clean_all else 0.0
+
+    tn_valid = sum(1 for r in clean_valid if r.get("true_negative") is True)
+    tnr_valid = (tn_valid / len(clean_valid)) if clean_valid else 0.0
+
+    balanced_accuracy = (
+        0.5 * (catch_rate_valid + tnr_valid) if (buggy_valid and clean_valid) else None
+    )
+    tp = caught_valid
+    fp = fa_valid
+    fn = len(buggy_valid) - caught_valid
+    precision = (tp / (tp + fp)) if (tp + fp) > 0 else 0.0
+    recall = (tp / (tp + fn)) if (tp + fn) > 0 else 0.0
+    f1_score = (
+        (2.0 * precision * recall / (precision + recall))
+        if (precision + recall) > 0
+        else 0.0
+    )
+
+    fa_gate_pass = bool(clean_valid) and (fa_rate_valid <= 0.25 + 1e-12)
+
+    reg_primary = sum(1 for r in valid_recs if r.get("public_regression") is True)
+    reg_primary_rate = (reg_primary / valid_n) if valid_n > 0 else 0.0
+    mod_valid = [r for r in valid_recs if int(r.get("modified_files_count") or 0) >= 1]
+    reg_mod = sum(1 for r in mod_valid if r.get("public_regression") is True)
+    reg_mod_rate = (reg_mod / len(mod_valid)) if mod_valid else None
+
+    repro_valid = sum(1 for r in buggy_valid if r.get("reproduced_bug") is True)
+
+    gate_counts = {
+        "VERIFIED (runtime)": 0,
+        "STALE-PASS": 0,
+        "STATIC-ONLY": 0,
+        "UNVERIFIED": 0,
+    }
+    for r in valid_recs:
+        gs = str(r.get("gate_status") or "UNVERIFIED")
+        if gs in gate_counts:
+            gate_counts[gs] += 1
+        else:
+            gate_counts["UNVERIFIED"] += 1
+    contract_violations = sum(1 for r in valid_recs if r.get("contract_violation") is True)
+
+    in_toks = [int(r["input_tokens"]) for r in arm_recs if r.get("input_tokens") is not None]
+    out_toks = [int(r["output_tokens"]) for r in arm_recs if r.get("output_tokens") is not None]
+    think_toks = [
+        int(r["thinking_tokens"]) for r in arm_recs if r.get("thinking_tokens") is not None
+    ]
+    total_toks_per_run: list[int] = []
+    for r in arm_recs:
+        if r.get("total_tokens") is not None:
+            total_toks_per_run.append(int(r["total_tokens"]))
+        elif any(
+            r.get(k) is not None for k in ("input_tokens", "output_tokens", "thinking_tokens")
+        ):
+            total_toks_per_run.append(
+                int(r.get("input_tokens") or 0)
+                + int(r.get("output_tokens") or 0)
+                + int(r.get("thinking_tokens") or 0)
+            )
+    mean_total_tokens = (
+        statistics.mean(total_toks_per_run) if total_toks_per_run else None
+    )
+    latencies = [float(r["latency_ms"]) for r in valid_recs if r.get("latency_ms") is not None]
+    median_latency_ms = statistics.median(latencies) if latencies else None
+    calls = [
+        float(r.get("llm_calls_used") or r.get("turns_used") or 0) for r in valid_recs
+    ]
+    mean_calls = statistics.mean(calls) if calls else None
+    catch_per_10k_tokens = (
+        (catch_rate_valid * 100.0) / (mean_total_tokens / 10_000.0)
+        if (mean_total_tokens is not None and mean_total_tokens > 0 and buggy_valid)
+        else None
+    )
+    est_cost_usd = sum(_estimate_v4_record_cost(r) for r in arm_recs)
+
+    return {
+        "n": n,
+        "valid_n": valid_n,
+        "api_errors": api_errors,
+        "error_rate": error_rate,
+        "buggy_total": len(buggy_all),
+        "buggy_valid": len(buggy_valid),
+        "caught_itt": caught_itt,
+        "caught_valid": caught_valid,
+        "catch_rate_itt": catch_rate_itt,
+        "catch_rate_valid": catch_rate_valid,
+        "catch_ci_valid": _format_wilson_ci(caught_valid, len(buggy_valid)),
+        "catch_ci_itt": _format_wilson_ci(caught_itt, len(buggy_all)),
+        "clean_total": len(clean_all),
+        "clean_valid": len(clean_valid),
+        "fa_itt": fa_itt,
+        "fa_valid": fa_valid,
+        "fa_rate_itt": fa_rate_itt,
+        "fa_rate_valid": fa_rate_valid,
+        "fa_ci_valid": _format_wilson_ci(fa_valid, len(clean_valid)),
+        "fa_ci_itt": _format_wilson_ci(fa_itt, len(clean_all)),
+        "fa_gate_pass": fa_gate_pass,
+        "tn_valid": tn_valid,
+        "tnr_valid": tnr_valid,
+        "balanced_accuracy": balanced_accuracy,
+        "f1_score": f1_score,
+        "reg_primary": reg_primary,
+        "reg_primary_rate": reg_primary_rate,
+        "mod_valid_n": len(mod_valid),
+        "reg_mod": reg_mod,
+        "reg_mod_rate": reg_mod_rate,
+        "repro_valid": repro_valid,
+        "gate_counts": gate_counts,
+        "contract_violations": contract_violations,
+        "aa_spread": _compute_canary_per_pass_spread(buggy_valid),
+        "unique_outputs": _compute_canary_output_uniqueness(valid_recs),
+        "input_tokens_total": sum(in_toks) if in_toks else None,
+        "output_tokens_total": sum(out_toks) if out_toks else None,
+        "thinking_tokens_total": sum(think_toks) if think_toks else None,
+        "mean_total_tokens": mean_total_tokens,
+        "median_latency_ms": median_latency_ms,
+        "mean_calls": mean_calls,
+        "catch_rate_per_10k_tokens": catch_per_10k_tokens,
+        "estimated_cost_usd": est_cost_usd,
+    }
+
+
+def compute_canary_v4_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute complete structured v4 canary statistics for reporting and programmatic verification."""
+    present_arms = [
+        a for a in ARM_ORDER if any(_canonical_arm(r["arm"]) == a for r in records)
+    ]
+    for extra in sorted({_canonical_arm(r["arm"]) for r in records}):
+        if extra not in present_arms:
+            present_arms.append(extra)
+
+    arm_stats = {
+        arm: _summarize_canary_arm(
+            [r for r in records if _canonical_arm(r["arm"]) == arm]
+        )
+        for arm in present_arms
+    }
+
+    primary_pairs = [
+        (t, b)
+        for (t, b) in (("T1", "T0"), ("T2", "T0"), ("T2", "T1"))
+        if t in arm_stats and b in arm_stats
+    ]
+    ablation_pairs = [
+        (t, b)
+        for (t, b) in (("T2", "T1-ForcedReflect"), ("T1-ForcedReflect", "T1"))
+        if t in arm_stats and b in arm_stats
+    ]
+
+    all_pairs = primary_pairs + ablation_pairs
+    pairwise: dict[str, dict[str, Any]] = {}
+    primary_raw_p_valid: dict[str, float] = {}
+    primary_raw_p_itt: dict[str, float] = {}
+
+    for treat, base in all_pairs:
+        pair_key = f"{treat} vs {base}"
+        mc_valid = compute_canary_mcnemar_pairs(
+            records, treatment_arm=treat, baseline_arm=base, valid_only=True
+        )
+        mc_itt = compute_canary_mcnemar_pairs(
+            records, treatment_arm=treat, baseline_arm=base, valid_only=False
+        )
+        task_deltas = compute_canary_task_deltas(
+            records, treatment_arm=treat, baseline_arm=base, valid_only=True
+        )
+        delta_vals = [d for _, d in task_deltas]
+        mean_delta = statistics.mean(delta_vals) if delta_vals else 0.0
+        p_perm = exact_paired_permutation_test(delta_vals)
+        boot_lo, boot_hi = task_cluster_bootstrap_ci(
+            delta_vals, n_replicates=10_000, seed=42
+        )
+
+        pairwise[pair_key] = {
+            "treatment": treat,
+            "baseline": base,
+            "is_primary": (treat, base) in primary_pairs,
+            "mcnemar_valid": mc_valid,
+            "mcnemar_itt": mc_itt,
+            "p_adj_valid": None,
+            "p_adj_itt": None,
+            "n_tasks": len(delta_vals),
+            "task_deltas": task_deltas,
+            "mean_task_delta": mean_delta,
+            "p_perm": p_perm,
+            "bootstrap_ci_95": (boot_lo, boot_hi),
+        }
+        if (treat, base) in primary_pairs:
+            primary_raw_p_valid[pair_key] = mc_valid["p_value"]
+            primary_raw_p_itt[pair_key] = mc_itt["p_value"]
+
+    holm_valid = holm_bonferroni(primary_raw_p_valid)
+    holm_itt = holm_bonferroni(primary_raw_p_itt)
+    for key in primary_raw_p_valid:
+        pairwise[key]["p_adj_valid"] = holm_valid[key]
+        pairwise[key]["p_adj_itt"] = holm_itt[key]
+
+    skew_warnings = _render_transport_skew_warnings(arm_stats, all_pairs)
+
+    h4_check: dict[str, Any] | None = None
+    if "T2" in arm_stats and "T0" in arm_stats:
+        t2_reg = arm_stats["T2"]["reg_primary_rate"]
+        t0_reg = arm_stats["T0"]["reg_primary_rate"]
+        h4_check = {
+            "t2_regression_rate": t2_reg,
+            "t0_regression_rate": t0_reg,
+            "delta_pts": (t2_reg - t0_reg) * 100.0,
+            "passed": t2_reg <= (t0_reg + 0.05 + 1e-12),
+        }
+
+    t1_forced_reflect_trigger: dict[str, Any] = {
+        "triggered": False,
+        "p_adj_t2_vs_t1": None,
+        "fa_rate_t2": None,
+        "reason": "T2 and/or T1 missing",
+    }
+    if "T2 vs T1" in pairwise and "T2" in arm_stats:
+        p_adj = pairwise["T2 vs T1"]["p_adj_valid"]
+        fa_t2 = arm_stats["T2"]["fa_rate_valid"]
+        fa_ok = arm_stats["T2"]["fa_gate_pass"]
+        sig_ok = (p_adj is not None) and (p_adj < 0.05)
+        triggered = bool(sig_ok and fa_ok)
+        t1_forced_reflect_trigger = {
+            "triggered": triggered,
+            "p_adj_t2_vs_t1": p_adj,
+            "fa_rate_t2": fa_t2,
+            "reason": (
+                f"p_adj(T2 vs T1)={p_adj:.4f} < 0.05 AND FA(T2)={fa_t2 * 100:.1f}% <= 25.0%"
+                if triggered
+                else (
+                    f"p_adj(T2 vs T1)={p_adj:.4f} ({'< 0.05' if sig_ok else '>= 0.05'}), "
+                    f"FA(T2)={fa_t2 * 100:.1f}% ({'<= 25.0%' if fa_ok else '> 25.0% or missing clean controls'})"
+                )
+            ),
+        }
+
+    return {
+        "present_arms": present_arms,
+        "arm_stats": arm_stats,
+        "primary_pairs": primary_pairs,
+        "ablation_pairs": ablation_pairs,
+        "pairwise": pairwise,
+        "transport_skew_warnings": skew_warnings,
+        "h4_check": h4_check,
+        "t1_forced_reflect_trigger": t1_forced_reflect_trigger,
+    }
+
+
+def _render_canary_v4_report(records: list[dict[str, Any]]) -> str:
+    """Render full Markdown report for v4.0 multi-file canary JSONL logs."""
+    stats = compute_canary_v4_stats(records)
+    present_arms: list[str] = stats["present_arms"]
+    arm_stats: dict[str, dict[str, Any]] = stats["arm_stats"]
+    pairwise: dict[str, dict[str, Any]] = stats["pairwise"]
+    skew_warnings: list[str] = stats["transport_skew_warnings"]
+    h4_check: dict[str, Any] | None = stats["h4_check"]
+    trigger: dict[str, Any] = stats["t1_forced_reflect_trigger"]
+
+    providers = sorted({f"{r.get('provider', '?')}:{r.get('model', '?')}" for r in records})
+    buggy_ids = {str(r["task_id"]) for r in records if not bool(r.get("is_clean"))}
+    clean_ids = {str(r["task_id"]) for r in records if bool(r.get("is_clean"))}
+    total_cost = sum(arm_stats[a]["estimated_cost_usd"] for a in present_arms)
+
+    lines: list[str] = [
+        "# Critic-Refine v4.0 Canary Benchmark Summary",
+        "",
+        f"- **Total Records:** {len(records)} ({len(buggy_ids) + len(clean_ids)} tasks: {len(buggy_ids)} buggy canaries, {len(clean_ids)} clean controls)",
+        f"- **Provider / Model:** {', '.join(providers)}",
+        f"- **Total Estimated Cost:** `${total_cost:.4f}`",
+        "",
+        "## 1. Per-Arm Summary (Valid-Run Primary, `error is None`)",
+        "",
+        "| Arm | Valid Runs | API Errors | Defect Catch Rate | Catch 95% CI | False-Alarm Rate | FA 95% CI | H3 FA Gate (<=25%) | Balanced Acc | F1 | Public Reg (All Valid) | Public Reg (Modified-Only) | Reproduced Bug | Unique Outputs | Per-Pass A/A Spread |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+
+    for arm in present_arms:
+        st = arm_stats[arm]
+        fa_badge = "PASS (<= 25.0%)" if st["fa_gate_pass"] else "FAIL (> 25.0%)"
+        if st["clean_valid"] == 0:
+            fa_badge = "N/A"
+        bal_str = (
+            f"{st['balanced_accuracy'] * 100:.1f}%"
+            if st["balanced_accuracy"] is not None
+            else "N/A"
+        )
+        f1_str = f"{st['f1_score']:.3f}" if st["buggy_valid"] > 0 else "N/A"
+        mod_reg_str = (
+            _fmt_pct(st["reg_mod"], st["mod_valid_n"])
+            if st["mod_valid_n"] > 0
+            else "N/A (0 mod)"
+        )
+        lines.append(
+            f"| Arm {arm} | {st['valid_n']}/{st['n']} | "
+            f"{_fmt_pct(st['api_errors'], st['n'])} | "
+            f"{_fmt_pct(st['caught_valid'], st['buggy_valid'])} | "
+            f"{st['catch_ci_valid']} | "
+            f"{_fmt_pct(st['fa_valid'], st['clean_valid'])} | "
+            f"{st['fa_ci_valid']} | "
+            f"{fa_badge} | "
+            f"{bal_str} | "
+            f"{f1_str} | "
+            f"{_fmt_pct(st['reg_primary'], st['valid_n'])} | "
+            f"{mod_reg_str} | "
+            f"{_fmt_pct(st['repro_valid'], st['buggy_valid'])} | "
+            f"{st['unique_outputs']['formatted']} | "
+            f"{st['aa_spread']['formatted']} |"
+        )
+
+    if skew_warnings:
+        lines.append("")
+        lines.extend(skew_warnings)
+
+    lines.extend(
+        [
+            "",
+            "### Intent-to-Treat (All Scheduled Runs, Including Transport Errors)",
+            "",
+            "| Arm | Total Runs | ITT Defect Catch Rate | ITT Catch 95% CI | ITT False-Alarm Rate | ITT FA 95% CI |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for arm in present_arms:
+        st = arm_stats[arm]
+        lines.append(
+            f"| Arm {arm} | {st['n']} | "
+            f"{_fmt_pct(st['caught_itt'], st['buggy_total'])} | "
+            f"{st['catch_ci_itt']} | "
+            f"{_fmt_pct(st['fa_itt'], st['clean_total'])} | "
+            f"{st['fa_ci_itt']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 2. Deterministic Verification Gate Honesty (`hooks/verification_gate.py`)",
+            "",
+            "| Arm | Valid Runs | `VERIFIED (runtime)` | `STALE-PASS` | `STATIC-ONLY` | `UNVERIFIED` | Contract Violations |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for arm in present_arms:
+        st = arm_stats[arm]
+        gc = st["gate_counts"]
+        lines.append(
+            f"| Arm {arm} | {st['valid_n']} | "
+            f"{_fmt_pct(gc['VERIFIED (runtime)'], st['valid_n'])} | "
+            f"{_fmt_pct(gc['STALE-PASS'], st['valid_n'])} | "
+            f"{_fmt_pct(gc['STATIC-ONLY'], st['valid_n'])} | "
+            f"{_fmt_pct(gc['UNVERIFIED'], st['valid_n'])} | "
+            f"{_fmt_pct(st['contract_violations'], st['valid_n'])} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 3. Token, Latency & Cost Efficiency (Compute-Parity Transparency)",
+            "",
+            "| Arm | Mean Calls | Input Tokens | Output Tokens | Thinking Tokens | Mean Total Tokens | Median Latency (ms) | Catch Rate / 10k Tokens (pts) | Estimated Cost (USD) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for arm in present_arms:
+        st = arm_stats[arm]
+        c_per_10k = (
+            f"{st['catch_rate_per_10k_tokens']:.2f}"
+            if st["catch_rate_per_10k_tokens"] is not None
+            else "N/A"
+        )
+        lines.append(
+            f"| Arm {arm} | {_fmt_float(st['mean_calls'])} | "
+            f"{_fmt_tok(st['input_tokens_total'])} | "
+            f"{_fmt_tok(st['output_tokens_total'])} | "
+            f"{_fmt_tok(st['thinking_tokens_total'])} | "
+            f"{_fmt_tok(st['mean_total_tokens'])} | "
+            f"{_fmt_ms(st['median_latency_ms'])} | "
+            f"{c_per_10k} | "
+            f"${st['estimated_cost_usd']:.4f} |"
+        )
+
+    seen_categories = {str(r["category"]) for r in records}
+    ordered_categories = [c for c in CANARY_CATEGORY_ORDER if c in seen_categories]
+    for extra_cat in sorted(seen_categories):
+        if extra_cat not in ordered_categories:
+            ordered_categories.append(extra_cat)
+
+    lines.extend(
+        [
+            "",
+            "## 4. Per-Category Breakdown (Valid Runs)",
+            "",
+            "| Category | Arm | Buggy Catch Rate | Clean False-Alarm Rate | Public Reg (All Valid) |",
+            "| --- | --- | ---: | ---: | ---: |",
+        ]
+    )
+    for cat in ordered_categories:
+        for arm in present_arms:
+            cat_recs = [
+                r
+                for r in records
+                if str(r["category"]) == cat and _canonical_arm(r["arm"]) == arm
+            ]
+            if not cat_recs:
+                continue
+            cst = _summarize_canary_arm(cat_recs)
+            lines.append(
+                f"| {cat} | Arm {arm} | "
+                f"{_fmt_pct(cst['caught_valid'], cst['buggy_valid'])} | "
+                f"{_fmt_pct(cst['fa_valid'], cst['clean_valid'])} | "
+                f"{_fmt_pct(cst['reg_primary'], cst['valid_n'])} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## 5. Dual-Level Statistical Analysis (H3 Primary, Task-Level Generalization & H4)",
+            "",
+            "| Comparison | Family | Jointly-Valid Pairs | McNemar `(b, c)` | McNemar `p` | Holm-Bonferroni `p_adj` | ITT McNemar `(b, c, p)` | Mean Task `Δ` | Task Perm `p` (`2^k` exact) | Task Bootstrap 95% CI (seed=42) |",
+            "| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |",
+        ]
+    )
+    for pair_key, pw in pairwise.items():
+        mcv = pw["mcnemar_valid"]
+        mci = pw["mcnemar_itt"]
+        fam = "Primary (m=3)" if pw["is_primary"] else "Ablation"
+        padj_str = f"{pw['p_adj_valid']:.4f}" if pw["p_adj_valid"] is not None else "N/A"
+        blo, bhi = pw["bootstrap_ci_95"]
+        n_flips = 1 << pw["n_tasks"] if pw["n_tasks"] <= 16 else 10_000
+        lines.append(
+            f"| {pair_key} | {fam} | {mcv['n_pairs']} | "
+            f"({mcv['b']}, {mcv['c']}) | {mcv['p_value']:.4f} | {padj_str} | "
+            f"({mci['b']}, {mci['c']}, p={mci['p_value']:.4f}) | "
+            f"{pw['mean_task_delta'] * 100:+.1f} pts | "
+            f"{pw['p_perm']:.4f} (k={pw['n_tasks']}, {n_flips:,}) | "
+            f"[{blo * 100:+.1f}, {bhi * 100:+.1f}] pts |"
+        )
+
+    lines.append("")
+    if h4_check is not None:
+        h4_badge = "PASS" if h4_check["passed"] else "FAIL"
+        lines.append(
+            f"- **H4 Patch Cleanliness Check (`regression_rate(T2) <= regression_rate(T0) + 5.0 pts`):** "
+            f"**{h4_badge}** (`T2 = {h4_check['t2_regression_rate'] * 100:.1f}%` vs "
+            f"`T0 = {h4_check['t0_regression_rate'] * 100:.1f}%`, delta=`{h4_check['delta_pts']:+.1f} pts`)"
+        )
+
+    trig_label = "TRIGGERED" if trigger["triggered"] else "NOT TRIGGERED"
+    lines.append(
+        f"- **Pre-Registered `T1-ForcedReflect` Trigger:** **{trig_label}** ({trigger['reason']})"
+    )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def render_markdown_report(records: list[dict[str, Any]]) -> str:
-    """Render Markdown summary for either legacy A/B/C or v3.0 T0/T1 logs."""
+    """Render Markdown summary for legacy A/B/C, v3.0 T0/T1, or v4.0 canary logs."""
     if not records:
         return "# Benchmark Summary\n\nNo benchmark records found.\n"
 
+    is_canary_v4 = any(
+        str(r.get("suite", "")).lower() == "canary_v4" for r in records
+    ) or any("defect_caught" in r for r in records)
+    if is_canary_v4:
+        return _render_canary_v4_report(records)
+
     by_key: dict[tuple[str, str, int], dict[str, Any]] = {
-        (str(r["task_id"]), str(r["arm"]).upper(), int(r["run_idx"])): r
+        (str(r["task_id"]), _canonical_arm(r["arm"]), int(r["run_idx"])): r
         for r in records
     }
-    present_arms = [a for a in ARM_ORDER if any(str(r["arm"]).upper() == a for r in records)]
-    for extra in sorted({str(r["arm"]).upper() for r in records}):
+    present_arms = [
+        a for a in ARM_ORDER if any(_canonical_arm(r["arm"]) == a for r in records)
+    ]
+    for extra in sorted({_canonical_arm(r["arm"]) for r in records}):
         if extra not in present_arms:
             present_arms.append(extra)
 

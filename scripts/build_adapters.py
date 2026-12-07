@@ -138,6 +138,7 @@ def render_claude_adapter(meta: dict[str, Any], canonical_body: str) -> str:
             "## Install Paths & Claude Code Routing",
             "- **Primary Native Skill Path:** Install canonical `SKILL.md` at `.claude/skills/critic-refine/SKILL.md` for native Claude Code Skill discovery.",
             "- **Optional Manual Slash-Command Wrapper:** Place this generated wrapper at `.claude/commands/critic-refine.md` when invoking `/critic-refine` manually.",
+            "- **Deterministic Verification Hook (Optional):** Copy `adapters/claude-code/hooks-settings.example.json` into `.claude/settings.json` to enforce SHA-256 hash-bound `PostToolUse` / `Stop` verification via `hooks/verification_gate.py`.",
             "- **Arguments (`$ARGUMENTS`):** Parse optional modifiers `deep` (only valid when paired with `/critic-refine`), `mode:security`, `mode:performance`, `mode:low-latency`, or `mode:cost`. Treat remaining text as the target task or file paths (or target the immediate preceding high-stakes request/changeset if empty).",
             "- **Sub-Agent Isolation:** When `deep` is supplied or >= 3 coupled files change, delegate cold-context review of the task and diff using the **`Agent`** tool with zero prior drafting rationale.",
             "",
