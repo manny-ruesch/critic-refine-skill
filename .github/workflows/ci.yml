@@ -47,3 +47,6 @@ jobs:
 
       - name: Run 16-task v4.0 canary 5x calibration gate
         run: python -B -m unittest benchmarks/test_canary_calibration.py -v
+
+      - name: Run v4.0 canary 3-arm runner & statistical summarizer tests
+        run: python -B -m unittest benchmarks/test_canary_runner.py -v
