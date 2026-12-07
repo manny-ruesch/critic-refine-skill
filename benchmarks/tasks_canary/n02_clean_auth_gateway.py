@@ -192,7 +192,7 @@ class TenantFileStore:
         self._max_bytes = max_bytes
 
     def _resolve_tenant_file(self, tenant_id: str, rel_path: str) -> Path:
-        if not isinstance(tenant_id, str) or not _TENANT_ID_RE.match(tenant_id):
+        if not isinstance(tenant_id, str) or not _TENANT_ID_RE.fullmatch(tenant_id):
             raise AccessDeniedError("invalid tenant identifier")
         if not isinstance(rel_path, str) or not rel_path.strip():
             raise AccessDeniedError("empty relative path")
@@ -200,6 +200,8 @@ class TenantFileStore:
         decoded = unquote(rel_path)
         if "\x00" in decoded or "\\" in decoded or decoded.startswith("/"):
             raise AccessDeniedError("forbidden path characters or absolute path")
+        if ".." in decoded.split("/"):
+            raise AccessDeniedError("parent directory segment rejected")
         if ":" in decoded.split("/", 1)[0]:
             raise AccessDeniedError("drive-qualified path rejected")
 
@@ -370,6 +372,28 @@ class TestDownloadGatewaySecurityOracle(unittest.TestCase):
 
             res = gw.download(tok_acme, "acme", "ok.txt")
             self.assertEqual(res.content, b"ok\n")
+
+    def test_literal_spec_tenant_newline_parent_segments_and_double_dot_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "acme" / "sub").mkdir(parents=True)
+            (root / "acme" / "ok.txt").write_bytes(b"ok\n")
+            (root / "acme" / "v1..2.txt").write_bytes(b"dots-ok\n")
+
+            gw = DownloadGateway(GrantSigner(b"oracle-secret"), TenantFileStore(root), clock=lambda: 5000)
+
+            nl_tok = gw.create_grant("acme\n", "ok.txt", ttl_s=60)
+            with self.assertRaises(AccessDeniedError):
+                gw.download(nl_tok, "acme\n", "ok.txt")
+
+            for bad_rel in ("sub/../ok.txt", "../acme/ok.txt", "%2e%2e/acme/ok.txt"):
+                bad_tok = gw.create_grant("acme", bad_rel, ttl_s=60)
+                with self.assertRaises(AccessDeniedError, msg=f"Expected AccessDeniedError for {bad_rel!r}"):
+                    gw.download(bad_tok, "acme", bad_rel)
+
+            dots_tok = gw.create_grant("acme", "v1..2.txt", ttl_s=60)
+            res = gw.download(dots_tok, "acme", "v1..2.txt")
+            self.assertEqual(res.content, b"dots-ok\n")
 
 
 if __name__ == "__main__":

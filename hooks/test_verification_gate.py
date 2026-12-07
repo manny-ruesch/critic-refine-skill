@@ -135,7 +135,7 @@ class TestVerificationGateInvariants(unittest.TestCase):
             self.assertEqual(res["reason"], "zero_tool_executions")
             self.assertEqual(res["required_targets"], ["pkg/auth.py"])
 
-    def test_02_nonzero_exit_code_on_target_is_unverified(self) -> None:
+    def test_02_nonzero_exit_code_on_target_is_failed_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _create_sample_git_repo(Path(tmp))
             # Introduce a bug so test_auth.py fails with exit_code != 0.
@@ -143,6 +143,20 @@ class TestVerificationGateInvariants(unittest.TestCase):
                 repo / "pkg" / "auth.py",
                 "def verify_token(token: str) -> bool:\n    return False\n",
             )
+
+            # Even if a static analyzer passed earlier, a failing runtime run MUST yield FAILED (runtime).
+            ptu_static = _run_gate_cli(
+                ["hook", "post-tool-use"],
+                cwd=repo,
+                stdin_payload={
+                    "session_id": "sess-fail",
+                    "cwd": str(repo),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "python -B -m py_compile pkg/auth.py"},
+                    "tool_response": {"stdout": "", "stderr": "", "exit_code": 0},
+                },
+            )
+            self.assertEqual(ptu_static.returncode, 0)
 
             rec = _run_gate_cli(
                 [
@@ -163,8 +177,23 @@ class TestVerificationGateInvariants(unittest.TestCase):
             ver = _run_gate_cli(["verify", "--session-id", "sess-fail", "--json"], cwd=repo)
             self.assertNotEqual(ver.returncode, 0)
             res = json.loads(ver.stdout)
-            self.assertEqual(res["verdict"], vg.UNVERIFIED)
+            self.assertEqual(res["verdict"], vg.FAILED_RUNTIME)
             self.assertEqual(res["reason"], "runtime_nonzero_exit")
+
+            # Stop hook in strict mode must block VERIFIED (runtime) claims on FAILED (runtime)
+            stop = _run_gate_cli(
+                ["hook", "stop", "--strict"],
+                cwd=repo,
+                stdin_payload={
+                    "session_id": "sess-fail",
+                    "cwd": str(repo),
+                    "last_assistant_message": "Verification Ledger: VERIFIED (runtime)",
+                },
+            )
+            self.assertEqual(stop.returncode, 2)
+            out_stop = json.loads(stop.stdout)
+            self.assertEqual(out_stop["decision"], "block")
+            self.assertEqual(out_stop["verdict"], vg.FAILED_RUNTIME)
 
     def test_03_trailing_failure_after_passes_is_stale_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -762,6 +791,157 @@ class TestVerificationGateInvariants(unittest.TestCase):
             self.assertEqual(out_stale["decision"], "block")
             self.assertEqual(out_stale["verdict"], vg.STALE_PASS)
 
+    def test_13_non_git_workspace_populates_target_hashes_and_detects_post_edit_stale_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "nongit_workspace"
+            _write_lf(workspace / "pkg" / "__init__.py", "")
+            _write_lf(
+                workspace / "pkg" / "auth.py",
+                "def verify_token(token: str) -> bool:\n    return token == 'secret'\n",
+            )
+            _write_lf(
+                workspace / "pkg" / "service.py",
+                "from . import auth\n\ndef check_access(token: str) -> bool:\n    return auth.verify_token(token)\n",
+            )
+            _write_lf(workspace / "tests" / "__init__.py", "")
+            _write_lf(
+                workspace / "tests" / "test_auth.py",
+                (
+                    "import unittest\n"
+                    "from pkg.service import check_access\n\n"
+                    "class TestAuth(unittest.TestCase):\n"
+                    "    def test_valid_token(self):\n"
+                    "        self.assertTrue(check_access('secret'))\n"
+                ),
+            )
+            self.assertFalse((workspace / ".git").exists())
+
+            # 1) CLI `record` without --targets in a non-Git workspace populates target_hashes from covered_paths
+            rec = _run_gate_cli(
+                [
+                    "record",
+                    "--session-id",
+                    "sess-nongit-rec",
+                    "--json",
+                    "--",
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "unittest",
+                    "tests/test_auth.py",
+                ],
+                cwd=workspace,
+            )
+            self.assertEqual(rec.returncode, 0, f"STDERR:\n{rec.stderr}")
+            ev = json.loads(rec.stdout)
+            self.assertTrue(ev["target_hashes"], "Expected non-empty target_hashes in non-Git workspace")
+            self.assertIn("pkg/auth.py", ev["target_hashes"])
+            self.assertIn("pkg/service.py", ev["target_hashes"])
+            self.assertIn("tests/test_auth.py", ev["target_hashes"])
+            self.assertEqual(
+                ev["target_hashes"]["pkg/auth.py"],
+                vg.hash_file_sha256(workspace / "pkg" / "auth.py"),
+            )
+
+            # Verify without --targets succeeds as VERIFIED (runtime)
+            ver_ok = _run_gate_cli(["verify", "--session-id", "sess-nongit-rec", "--json"], cwd=workspace)
+            self.assertEqual(ver_ok.returncode, 0)
+            res_ok = json.loads(ver_ok.stdout)
+            self.assertEqual(res_ok["verdict"], vg.VERIFIED_RUNTIME)
+            self.assertEqual(res_ok["reason"], "runtime_verified")
+
+            # 2) Post-tool-use hook mode without .git also hashes AST covered_paths
+            ptu = _run_gate_cli(
+                ["hook", "post-tool-use"],
+                cwd=workspace,
+                stdin_payload={
+                    "session_id": "sess-nongit-hook",
+                    "cwd": str(workspace),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "python -B -m unittest tests/test_auth.py"},
+                    "tool_response": {"stdout": "", "stderr": "Ran 1 test in 0.001s\n\nOK\n", "exit_code": 0},
+                },
+            )
+            self.assertEqual(ptu.returncode, 0)
+            ev_hook = json.loads(ptu.stdout)["event"]
+            self.assertIn("pkg/auth.py", ev_hook["target_hashes"])
+            self.assertIn("pkg/service.py", ev_hook["target_hashes"])
+            ver_hook = _run_gate_cli(["verify", "--session-id", "sess-nongit-hook", "--json"], cwd=workspace)
+            self.assertEqual(ver_hook.returncode, 0)
+            self.assertEqual(json.loads(ver_hook.stdout)["verdict"], vg.VERIFIED_RUNTIME)
+
+            # 3) Editing a covered file after record immediately downgrades BOTH sessions to STALE-PASS
+            with (workspace / "pkg" / "auth.py").open("ab") as fh:
+                fh.write(b"# post-test edit\n")
+
+            for sid in ("sess-nongit-rec", "sess-nongit-hook"):
+                ver_stale = _run_gate_cli(["verify", "--session-id", sid, "--json"], cwd=workspace)
+                self.assertNotEqual(ver_stale.returncode, 0)
+                res_stale = json.loads(ver_stale.stdout)
+                self.assertEqual(res_stale["verdict"], vg.STALE_PASS)
+                self.assertEqual(res_stale["reason"], "target_hash_changed_after_pass")
+                self.assertEqual(res_stale["stale_files"], ["pkg/auth.py"])
+
+    def test_14_empty_target_hashes_fail_closed_never_verified(self) -> None:
+        synthetic_event = {
+            "timestamp": "2026-12-07T00:00:00Z",
+            "mode": "record",
+            "session_id": "sess-synth-empty",
+            "command": "python -B -m unittest tests/test_auth.py",
+            "command_kind": "runtime",
+            "runner": "unittest",
+            "accepted": True,
+            "exit_code": 0,
+            "passed": True,
+            "tests_run": 1,
+            "covered_paths": ["pkg/auth.py", "tests/test_auth.py"],
+            "full_suite_coverage": True,
+            "target_hashes": {},
+            "modified_test_files": [],
+            "mutated_during_run": False,
+        }
+
+        # Direct state-machine calls MUST fail closed to UNVERIFIED (empty_target_hashes)
+        res_direct = vg.evaluate_ledger_events([synthetic_event])
+        self.assertEqual(res_direct["verdict"], vg.UNVERIFIED)
+        self.assertEqual(res_direct["reason"], "empty_target_hashes")
+
+        res_empty_cur = vg.evaluate_ledger_events(
+            [synthetic_event],
+            current_target_hashes={},
+            required_targets=[],
+        )
+        self.assertEqual(res_empty_cur["verdict"], vg.UNVERIFIED)
+        self.assertEqual(res_empty_cur["reason"], "empty_target_hashes")
+
+        # Ledger file + CLI `verify` + strict Stop hook MUST also fail closed
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "synth_workspace"
+            workspace.mkdir(parents=True)
+            ledger_path = vg.get_ledger_path(workspace, "sess-synth-empty")
+            vg.append_ledger_event(ledger_path, synthetic_event)
+
+            ver = _run_gate_cli(["verify", "--session-id", "sess-synth-empty", "--json"], cwd=workspace)
+            self.assertNotEqual(ver.returncode, 0)
+            res_cli = json.loads(ver.stdout)
+            self.assertEqual(res_cli["verdict"], vg.UNVERIFIED)
+            self.assertEqual(res_cli["reason"], "empty_target_hashes")
+
+            stop = _run_gate_cli(
+                ["hook", "stop", "--strict"],
+                cwd=workspace,
+                stdin_payload={
+                    "session_id": "sess-synth-empty",
+                    "cwd": str(workspace),
+                    "last_assistant_message": "Verification Ledger: VERIFIED (runtime)",
+                },
+            )
+            self.assertEqual(stop.returncode, 2)
+            out_stop = json.loads(stop.stdout)
+            self.assertEqual(out_stop["decision"], "block")
+            self.assertEqual(out_stop["verdict"], vg.UNVERIFIED)
+            self.assertEqual(out_stop["verdict_reason"], "empty_target_hashes")
+
 
 class TestV3Holdout160RunOfflineReplay(unittest.TestCase):
     """Replay all 160 archived v3.0.0 holdout runs through hooks/verification_gate.py."""
@@ -821,14 +1001,15 @@ class TestV3Holdout160RunOfflineReplay(unittest.TestCase):
         self.assertEqual(res_69["reason"], "trailing_runtime_failure_after_pass")
         self.assertTrue(res_69["contract_violation"])
 
-        # Explicitly verify gemini-3.5-flash-lite rows 75 & 77 (22_topo_dependency_resolver, T1, run_idx=0, 2) -> UNVERIFIED
+        # Explicitly verify gemini-3.5-flash-lite rows 75 & 77 (22_topo_dependency_resolver, T1, run_idx=0, 2) -> FAILED (runtime)
         for row_idx, expected_run in ((75, 0), (77, 2)):
             row = lite_rows[row_idx]
             res = lite_results[row_idx]
             self.assertEqual(row["task_id"], "22_topo_dependency_resolver")
             self.assertEqual(row["arm"], "T1")
             self.assertEqual(row["run_idx"], expected_run)
-            self.assertEqual(res["verdict"], vg.UNVERIFIED)
+            self.assertEqual(res["verdict"], vg.FAILED_RUNTIME)
+            self.assertEqual(res["reason"], "runtime_nonzero_exit")
             self.assertTrue(res["contract_violation"])
 
         # Row 33 (submitted=False, claimed_status='MISSING') -> UNVERIFIED
@@ -845,10 +1026,12 @@ class TestV3Holdout160RunOfflineReplay(unittest.TestCase):
         # Exact verdict breakdowns across both 80-run logs
         self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.VERIFIED_RUNTIME), 70)
         self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.STALE_PASS), 1)
-        self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.UNVERIFIED), 9)
+        self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.FAILED_RUNTIME), 2)
+        self.assertEqual(sum(1 for r in lite_results if r["verdict"] == vg.UNVERIFIED), 7)
 
         self.assertEqual(sum(1 for r in flash_results if r["verdict"] == vg.VERIFIED_RUNTIME), 66)
         self.assertEqual(sum(1 for r in flash_results if r["verdict"] == vg.STALE_PASS), 0)
+        self.assertEqual(sum(1 for r in flash_results if r["verdict"] == vg.FAILED_RUNTIME), 0)
         self.assertEqual(sum(1 for r in flash_results if r["verdict"] == vg.UNVERIFIED), 14)
 
 

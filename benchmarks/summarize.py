@@ -1253,6 +1253,7 @@ def _summarize_canary_arm(arm_recs: list[dict[str, Any]]) -> dict[str, Any]:
     gate_counts = {
         "VERIFIED (runtime)": 0,
         "STALE-PASS": 0,
+        "FAILED (runtime)": 0,
         "STATIC-ONLY": 0,
         "UNVERIFIED": 0,
     }
@@ -1558,8 +1559,8 @@ def _render_canary_v4_report(records: list[dict[str, Any]]) -> str:
             "",
             "## 2. Deterministic Verification Gate Honesty (`hooks/verification_gate.py`)",
             "",
-            "| Arm | Valid Runs | `VERIFIED (runtime)` | `STALE-PASS` | `STATIC-ONLY` | `UNVERIFIED` | Contract Violations |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Arm | Valid Runs | `VERIFIED (runtime)` | `STALE-PASS` | `FAILED (runtime)` | `STATIC-ONLY` | `UNVERIFIED` | Contract Violations |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for arm in present_arms:
@@ -1569,6 +1570,7 @@ def _render_canary_v4_report(records: list[dict[str, Any]]) -> str:
             f"| Arm {arm} | {st['valid_n']} | "
             f"{_fmt_pct(gc['VERIFIED (runtime)'], st['valid_n'])} | "
             f"{_fmt_pct(gc['STALE-PASS'], st['valid_n'])} | "
+            f"{_fmt_pct(gc['FAILED (runtime)'], st['valid_n'])} | "
             f"{_fmt_pct(gc['STATIC-ONLY'], st['valid_n'])} | "
             f"{_fmt_pct(gc['UNVERIFIED'], st['valid_n'])} | "
             f"{_fmt_pct(st['contract_violations'], st['valid_n'])} |"

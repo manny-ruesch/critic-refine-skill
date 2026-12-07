@@ -5,6 +5,24 @@ All notable changes to `critic-refine-skill` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.0] - 2026-12-07
+
+### Added
+- **First-Class `FAILED (runtime)` Gate State (`hooks/verification_gate.py`, `SKILL.md`, `benchmarks/summarize.py`) — Community Feedback (WAQAS AHMAD):**
+  - Promoted `FAILED (runtime)` to a first-class top-level verdict separating observed runtime test failures (`runtime_nonzero_exit`) from missing/invalid evidence (`UNVERIFIED`), yielding 5 deterministic states: `VERIFIED (runtime)`, `STALE-PASS`, `FAILED (runtime)`, `STATIC-ONLY`, and `UNVERIFIED`.
+  - Preserved strict gating semantics (`verify` exits non-zero on anything other than `VERIFIED (runtime)`, and `hook stop --strict` blocks unsupported `VERIFIED (runtime)` claims on `FAILED (runtime)`). Added `py_compile` to static runners capped at `STATIC-ONLY`.
+  - Updated `SKILL.md` to `v4.1.0` (`37/40` lines), updated `scripts/validate_skill.py` and regenerated Claude Code / Cursor adapters with zero drift, and added a `FAILED (runtime)` column to `benchmarks/summarize.py` (100% backward-compatible with archived `v4.0.0` JSONLs).
+  - Updated `160`-run `v3.0.0` offline replay (`hooks/test_verification_gate.py`): `0/160` false `VERIFIED (runtime)`; row `69` (`[pass, pass, FAIL]`) remains `STALE-PASS`; rows `75` and `77` (`22_topo_dependency_resolver`, non-zero runtime exit) now classify cleanly as `FAILED (runtime)` (`runtime_nonzero_exit`), while `submitted=False` and `14` `MALFORMED_FUNCTION_CALL` rows remain `UNVERIFIED`.
+
+### Fixed
+- **Fail-Closed Non-Git `target_hashes` Blind Spot (`hooks/verification_gate.py`, `hooks/test_verification_gate.py`):**
+  - When `resolve_targets()` finds no git-tracked/modified targets and no explicit `--targets` are provided (e.g., non-Git workspaces), `record` and `hook post-tool-use` now automatically fall back to hashing all repo-local files in `covered_paths` (`sys.modules` runtime trace in `record`; AST import closure in `post-tool-use`), and `verify` re-hashes those recorded files on disk so post-test edits immediately trigger `STALE-PASS` (`target_hash_changed_after_pass`).
+  - Enforced a hard fail-closed invariant in `evaluate_ledger_events` / `verify`: **never** return `VERIFIED (runtime)` when `target_hashes` is empty — always downgrade to `UNVERIFIED` (`reason = "empty_target_hashes"`). Added dedicated tests (`test_13`, `test_14`).
+- **Clean Control `N02_clean_auth_gateway` Literal Spec Hardening (`benchmarks/tasks_canary/n02_clean_auth_gateway.py`):**
+  - Switched `_TENANT_ID_RE.match(tenant_id)` to `_TENANT_ID_RE.fullmatch(tenant_id)` in `gateway/storage.py` so trailing newlines (e.g., `"acme\n"`) raise `AccessDeniedError`.
+  - Rejected explicit parent-directory segments (`".." in decoded.split("/")`) so `"sub/../ok.txt"`, `"../acme/ok.txt"`, and `"%2e%2e/acme/ok.txt"` raise `AccessDeniedError` per `SPEC.md` Invariant 4 while preserving legitimate filenames like `"v1..2.txt"`.
+  - Added explicit oracle assertions in `N02`'s `ORACLE_TEST_PY` and verified `5×` consecutive offline calibration with `0` flakiness.
+
 ## [4.0.0] - 2026-12-07
 
 ### Added

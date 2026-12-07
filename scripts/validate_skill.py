@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Zero-dependency validator for SKILL.md v4.0.0, hooks, adapters, and release docs.
+"""Zero-dependency validator for SKILL.md v4.1.0, hooks, adapters, and release docs.
 
 Uses Python 3 standard library only. Enforces frontmatter validity, line-count
-budget (<= 40 lines), v4.0.0 contract markers, Evidence Gate states (including
-STALE-PASS), hooks/verification_gate.py presence, zero /100 score regressions,
-canonical mode flags, tight adapter wrapper checks, version & README local path
-integrity, LF line endings across tracked files, and zero adapter drift.
+budget (<= 40 lines), v4.1.0 contract markers, Evidence Gate states (including
+STALE-PASS and FAILED (runtime)), hooks/verification_gate.py presence, zero /100
+score regressions, canonical mode flags, tight adapter wrapper checks, version &
+README local path integrity, LF line endings across tracked files, and zero
+adapter drift.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ CLAUDE_HOOKS_EXAMPLE_PATH = ROOT_DIR / "adapters" / "claude-code" / "hooks-setti
 V4_SPEC_PATH = ROOT_DIR / "docs" / "V4_SPEC.md"
 
 MAX_SKILL_LINES = 40
-EXPECTED_VERSION = "4.0.0"
+EXPECTED_VERSION = "4.1.0"
 PRERELEASE_DOC_BASELINE_VERSION = "3.0.0"
 EXPECTED_AUTHOR = "Manny Ruesch"
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -67,6 +68,7 @@ LEGACY_FRENCH_MODES = (
 EVIDENCE_GATE_STATES = (
     "VERIFIED (runtime)",
     "STALE-PASS",
+    "FAILED (runtime)",
     "STATIC-ONLY",
     "UNVERIFIED",
 )
@@ -442,7 +444,7 @@ def main() -> int:
     print("  [PASS] Deterministic verification gate (hooks/verification_gate.py & Claude Code hook config)")
     print("  [PASS] Canonical mode flags (security, performance, low-latency, cost)")
     print(
-        "  [PASS] Evidence Gate states (VERIFIED (runtime), STALE-PASS, STATIC-ONLY, UNVERIFIED) & zero /100 regressions"
+        "  [PASS] Evidence Gate states (VERIFIED (runtime), STALE-PASS, FAILED (runtime), STATIC-ONLY, UNVERIFIED) & zero /100 regressions"
     )
     print("  [PASS] Required sections, Agent/delegate_task isolation, and Checked & Cleared markers")
     print(f"  [PASS] Docs & version check ({doc_version_mode}; {doc_paths_count} README refs checked)")
