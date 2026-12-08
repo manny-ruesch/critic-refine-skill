@@ -1055,6 +1055,314 @@ class TestVerificationGateInvariants(unittest.TestCase):
             self.assertEqual(out_stop["verdict"], vg.FAILED_RUNTIME)
             self.assertEqual(out_stop["verdict_reason"], "trailing_runtime_failure_after_pass")
 
+    def test_16_git_mode_post_pass_delete_is_stale_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _create_sample_git_repo(Path(tmp))
+            auth_file = repo / "pkg" / "auth.py"
+            _write_lf(
+                auth_file,
+                "def verify_token(token: str) -> bool:\n    return token == 'secret'\n# modified before pass\n",
+            )
+
+            sid = "sess-post-pass-delete"
+            rec = _run_gate_cli(
+                [
+                    "record",
+                    "--session-id",
+                    sid,
+                    "--json",
+                    "--",
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "unittest",
+                    "tests/test_auth.py",
+                ],
+                cwd=repo,
+            )
+            self.assertEqual(rec.returncode, 0, f"STDERR:\n{rec.stderr}")
+            ev = json.loads(rec.stdout)
+            self.assertIn("pkg/auth.py", ev["target_hashes"])
+
+            ver_ok = _run_gate_cli(["verify", "--session-id", sid, "--json"], cwd=repo)
+            self.assertEqual(ver_ok.returncode, 0)
+            self.assertEqual(json.loads(ver_ok.stdout)["verdict"], vg.VERIFIED_RUNTIME)
+
+            # Delete the modified tracked file on disk after the passing test
+            auth_file.unlink()
+            self.assertFalse(auth_file.exists())
+
+            ver_del = _run_gate_cli(["verify", "--session-id", sid, "--json"], cwd=repo)
+            self.assertNotEqual(ver_del.returncode, 0)
+            res_del = json.loads(ver_del.stdout)
+            self.assertEqual(res_del["verdict"], vg.STALE_PASS)
+            self.assertEqual(res_del["reason"], "target_hash_changed_after_pass")
+            self.assertEqual(res_del["stale_files"], ["pkg/auth.py"])
+
+            stop = _run_gate_cli(
+                ["hook", "stop", "--strict"],
+                cwd=repo,
+                stdin_payload={
+                    "session_id": sid,
+                    "cwd": str(repo),
+                    "last_assistant_message": "Verification Ledger: VERIFIED (runtime)",
+                },
+            )
+            self.assertEqual(stop.returncode, 2)
+            out_stop = json.loads(stop.stdout)
+            self.assertEqual(out_stop["decision"], "block")
+            self.assertEqual(out_stop["verdict"], vg.STALE_PASS)
+            self.assertEqual(out_stop["verdict_reason"], "target_hash_changed_after_pass")
+            self.assertEqual(out_stop["stale_files"], ["pkg/auth.py"])
+
+    def test_17_git_mode_post_pass_partial_revert_to_head_is_stale_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _create_sample_git_repo(Path(tmp))
+            auth_file = repo / "pkg" / "auth.py"
+            service_file = repo / "pkg" / "service.py"
+            _write_lf(
+                auth_file,
+                "def verify_token(token: str) -> bool:\n    return token == 'secret'\n# auth edit\n",
+            )
+            _write_lf(
+                service_file,
+                "from . import auth\n\ndef check_access(token: str) -> bool:\n    return auth.verify_token(token)\n# service edit\n",
+            )
+
+            sid = "sess-partial-revert"
+            rec = _run_gate_cli(
+                [
+                    "record",
+                    "--session-id",
+                    sid,
+                    "--json",
+                    "--",
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "unittest",
+                    "tests/test_auth.py",
+                ],
+                cwd=repo,
+            )
+            self.assertEqual(rec.returncode, 0, f"STDERR:\n{rec.stderr}")
+            ev = json.loads(rec.stdout)
+            self.assertIn("pkg/auth.py", ev["target_hashes"])
+            self.assertIn("pkg/service.py", ev["target_hashes"])
+
+            ver_ok = _run_gate_cli(["verify", "--session-id", sid, "--json"], cwd=repo)
+            self.assertEqual(ver_ok.returncode, 0)
+            self.assertEqual(json.loads(ver_ok.stdout)["verdict"], vg.VERIFIED_RUNTIME)
+
+            # Revert only pkg/auth.py back to HEAD while pkg/service.py stays modified
+            _run_git(repo, "checkout", "--", "pkg/auth.py")
+
+            ver_rev = _run_gate_cli(["verify", "--session-id", sid, "--json"], cwd=repo)
+            self.assertNotEqual(ver_rev.returncode, 0)
+            res_rev = json.loads(ver_rev.stdout)
+            self.assertEqual(res_rev["verdict"], vg.STALE_PASS)
+            self.assertEqual(res_rev["reason"], "target_hash_changed_after_pass")
+            self.assertEqual(res_rev["stale_files"], ["pkg/auth.py"])
+
+            stop = _run_gate_cli(
+                ["hook", "stop", "--strict"],
+                cwd=repo,
+                stdin_payload={
+                    "session_id": sid,
+                    "cwd": str(repo),
+                    "last_assistant_message": "Verification Ledger: VERIFIED (runtime)",
+                },
+            )
+            self.assertEqual(stop.returncode, 2)
+            out_stop = json.loads(stop.stdout)
+            self.assertEqual(out_stop["decision"], "block")
+            self.assertEqual(out_stop["verdict"], vg.STALE_PASS)
+            self.assertEqual(out_stop["stale_files"], ["pkg/auth.py"])
+
+    def test_18_git_mode_post_pass_full_revert_to_head_is_stale_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _create_sample_git_repo(Path(tmp))
+            auth_file = repo / "pkg" / "auth.py"
+            _write_lf(
+                auth_file,
+                "def verify_token(token: str) -> bool:\n    return token == 'secret'\n# full revert test\n",
+            )
+
+            sid = "sess-full-revert"
+            rec = _run_gate_cli(
+                [
+                    "record",
+                    "--session-id",
+                    sid,
+                    "--json",
+                    "--",
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "unittest",
+                    "tests/test_auth.py",
+                ],
+                cwd=repo,
+            )
+            self.assertEqual(rec.returncode, 0, f"STDERR:\n{rec.stderr}")
+            self.assertIn("pkg/auth.py", json.loads(rec.stdout)["target_hashes"])
+
+            # Revert ALL changes back to HEAD so `git status --porcelain` is completely clean
+            _run_git(repo, "checkout", "--", "pkg/auth.py")
+            status_proc = subprocess.run(
+                ["git", "-C", str(repo), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            non_ledger_lines = [
+                line for line in status_proc.stdout.splitlines() if ".critic-refine" not in line
+            ]
+            self.assertEqual(non_ledger_lines, [])
+
+            ver_rev = _run_gate_cli(["verify", "--session-id", sid, "--json"], cwd=repo)
+            self.assertNotEqual(ver_rev.returncode, 0)
+            res_rev = json.loads(ver_rev.stdout)
+            self.assertEqual(res_rev["verdict"], vg.STALE_PASS)
+            self.assertEqual(res_rev["reason"], "target_hash_changed_after_pass")
+            self.assertEqual(res_rev["stale_files"], ["pkg/auth.py"])
+
+            stop = _run_gate_cli(
+                ["hook", "stop", "--strict"],
+                cwd=repo,
+                stdin_payload={
+                    "session_id": sid,
+                    "cwd": str(repo),
+                    "last_assistant_message": "Verification Ledger: VERIFIED (runtime)",
+                },
+            )
+            self.assertEqual(stop.returncode, 2)
+            out_stop = json.loads(stop.stdout)
+            self.assertEqual(out_stop["decision"], "block")
+            self.assertEqual(out_stop["verdict"], vg.STALE_PASS)
+            self.assertEqual(out_stop["verdict_reason"], "target_hash_changed_after_pass")
+            self.assertEqual(out_stop["stale_files"], ["pkg/auth.py"])
+
+    def test_19_same_hash_pass_fail_pass_recovers_verified_with_flake_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            repo = _create_sample_git_repo(tmp_root)
+            external_flag = tmp_root / "flake_trigger.flag"
+
+            _write_lf(
+                repo / "pkg" / "auth.py",
+                "def verify_token(token: str) -> bool:\n    return token == 'secret'\n# flake h1\n",
+            )
+            _write_lf(
+                repo / "tests" / "test_auth.py",
+                (
+                    "import pathlib\n"
+                    "import unittest\n"
+                    "from pkg.service import check_access\n\n"
+                    f"_FLAG = pathlib.Path({str(external_flag)!r})\n\n"
+                    "class TestAuth(unittest.TestCase):\n"
+                    "    def test_valid_token(self):\n"
+                    "        if _FLAG.exists():\n"
+                    "            self.fail('simulated transient same-hash flake')\n"
+                    "        self.assertTrue(check_access('secret'))\n"
+                    "    def test_invalid_token(self):\n"
+                    "        self.assertFalse(check_access('bad'))\n"
+                ),
+            )
+
+            sid = "sess-pass-fail-pass-flake"
+            cmd = [
+                "record",
+                "--session-id",
+                sid,
+                "--json",
+                "--",
+                sys.executable,
+                "-B",
+                "-m",
+                "unittest",
+                "tests/test_auth.py",
+            ]
+
+            # 1) PASS on hashes H1
+            rec1 = _run_gate_cli(cmd, cwd=repo)
+            self.assertEqual(rec1.returncode, 0, f"STDERR:\n{rec1.stderr}")
+            ev1 = json.loads(rec1.stdout)
+            h1 = ev1["target_hashes"]
+            self.assertTrue(h1)
+            self.assertEqual(ev1["exit_code"], 0)
+            self.assertTrue(ev1["passed"])
+
+            # 2) FAIL on identical hashes H1
+            _write_lf(external_flag, "flake\n")
+            self.assertEqual(vg.compute_target_hashes(repo, list(h1.keys())), h1)
+            rec2 = _run_gate_cli(cmd, cwd=repo)
+            self.assertNotEqual(rec2.returncode, 0)
+            ev2 = json.loads(rec2.stdout)
+            self.assertEqual(ev2["target_hashes"], h1)
+            self.assertNotEqual(ev2["exit_code"], 0)
+            self.assertFalse(ev2["passed"])
+
+            # 3) PASS again on identical hashes H1
+            external_flag.unlink()
+            self.assertEqual(vg.compute_target_hashes(repo, list(h1.keys())), h1)
+            rec3 = _run_gate_cli(cmd, cwd=repo)
+            self.assertEqual(rec3.returncode, 0, f"STDERR:\n{rec3.stderr}")
+            ev3 = json.loads(rec3.stdout)
+            self.assertEqual(ev3["target_hashes"], h1)
+            self.assertEqual(ev3["exit_code"], 0)
+            self.assertTrue(ev3["passed"])
+
+            # Verify JSON output: recovers VERIFIED (runtime) (exit 0) and surfaces flake history
+            ver_json = _run_gate_cli(["verify", "--session-id", sid, "--json"], cwd=repo)
+            self.assertEqual(ver_json.returncode, 0)
+            res = json.loads(ver_json.stdout)
+            self.assertEqual(res["verdict"], vg.VERIFIED_RUNTIME)
+            self.assertEqual(res["reason"], "runtime_verified")
+            self.assertEqual(res["events_count"], 3)
+            self.assertEqual(res["runtime_events_count"], 3)
+            self.assertEqual(res["prior_runtime_failures"], 1)
+            self.assertIs(res["same_hash_flake_detected"], True)
+            self.assertEqual(res["latest_passing_event"]["target_hashes"], h1)
+
+            # Verify human-readable CLI output also exits 0 and emits flake telemetry + stderr warning
+            ver_text = _run_gate_cli(["verify", "--session-id", sid], cwd=repo)
+            self.assertEqual(ver_text.returncode, 0)
+            self.assertIn("VERDICT: VERIFIED (runtime)", ver_text.stdout)
+            self.assertIn("PRIOR_RUNTIME_FAILURES: 1 (same_hash_flake_detected=True)", ver_text.stdout)
+            self.assertIn("same-hash flake detected", ver_text.stderr)
+
+            # Verify all 3 events are preserved in exact order in the append-only JSONL ledger
+            ledger_path = vg.get_ledger_path(repo, sid)
+            ledger_events = vg.read_ledger_events(ledger_path)
+            self.assertEqual(len(ledger_events), 3)
+            self.assertEqual(ledger_events[0]["exit_code"], 0)
+            self.assertTrue(ledger_events[0]["passed"])
+            self.assertEqual(ledger_events[0]["target_hashes"], h1)
+            self.assertNotEqual(ledger_events[1]["exit_code"], 0)
+            self.assertFalse(ledger_events[1]["passed"])
+            self.assertEqual(ledger_events[1]["target_hashes"], h1)
+            self.assertEqual(ledger_events[2]["exit_code"], 0)
+            self.assertTrue(ledger_events[2]["passed"])
+            self.assertEqual(ledger_events[2]["target_hashes"], h1)
+
+            # Strict stop hook allows VERIFIED (runtime) while surfacing flake fields
+            stop = _run_gate_cli(
+                ["hook", "stop", "--strict"],
+                cwd=repo,
+                stdin_payload={
+                    "session_id": sid,
+                    "cwd": str(repo),
+                    "last_assistant_message": "Verification Ledger: VERIFIED (runtime)",
+                },
+            )
+            self.assertEqual(stop.returncode, 0)
+            out_stop = json.loads(stop.stdout)
+            self.assertEqual(out_stop["decision"], "allow")
+            self.assertEqual(out_stop["verdict"], vg.VERIFIED_RUNTIME)
+            self.assertEqual(out_stop["prior_runtime_failures"], 1)
+            self.assertIs(out_stop["same_hash_flake_detected"], True)
+
 
 class TestV3Holdout160RunOfflineReplay(unittest.TestCase):
     """Replay all 160 archived v3.0.0 holdout runs through hooks/verification_gate.py."""

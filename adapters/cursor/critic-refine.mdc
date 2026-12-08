@@ -6,7 +6,7 @@ alwaysApply: false
 
 <!-- GENERATED FILE - DO NOT EDIT DIRECTLY. Source: SKILL.md | Generator: scripts/build_adapters.py -->
 
-# Critic-Refine (Cursor Rule — v4.1.1)
+# Critic-Refine (Cursor Rule — v4.2.0)
 
 ## Cursor Harness Routing
 - **Scoped Activation:** `alwaysApply: false` keeps this rule inactive on routine CRUD, trivial refactors, and Q&A. Invoke explicitly with `@critic-refine` / `/critic-refine` (optionally paired with `deep` or `mode:security|performance|low-latency|cost`), or allow matching only on high-stakes invariants.

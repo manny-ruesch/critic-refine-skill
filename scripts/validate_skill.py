@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Zero-dependency validator for SKILL.md v4.1.1, hooks, adapters, and release docs.
+"""Zero-dependency validator for SKILL.md v4.2.0, hooks, adapters, and release docs.
 
 Uses Python 3 standard library only. Enforces frontmatter validity, line-count
-budget (<= 40 lines), v4.1.1 contract markers, Evidence Gate states (including
+budget (<= 40 lines), v4.2.0 contract markers, Evidence Gate states (including
 STALE-PASS and FAILED (runtime)), hooks/verification_gate.py presence, zero /100
 score regressions, canonical mode flags, tight adapter wrapper checks, version &
 README local path integrity, LF line endings across tracked files, and zero
@@ -39,7 +39,7 @@ CLAUDE_HOOKS_EXAMPLE_PATH = ROOT_DIR / "adapters" / "claude-code" / "hooks-setti
 V4_SPEC_PATH = ROOT_DIR / "docs" / "V4_SPEC.md"
 
 MAX_SKILL_LINES = 40
-EXPECTED_VERSION = "4.1.1"
+EXPECTED_VERSION = "4.2.0"
 PRERELEASE_DOC_BASELINE_VERSION = "3.0.0"
 EXPECTED_AUTHOR = "Manny Ruesch"
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")

@@ -1,13 +1,13 @@
 ---
 name: critic-refine
 description: "Adversarial verification for high-stakes code (concurrency, auth/security, persistence/crash-safety, distributed state, parsers, schedulers). Activate on '/critic-refine' or 'critic-refine' (optional 'deep' or 'mode:security|performance|low-latency|cost'). Never trigger on standalone 'deep', routine CRUD, trivial refactors, or simple Q&A."
-version: 4.1.1
+version: 4.2.0
 author: Manny Ruesch
 license: MIT
 platforms: [linux, macos, windows]
 ---
 
-# Critic-Refine (v4.1.1)
+# Critic-Refine (v4.2.0)
 
 Codebase-grounded adversarial verification backed by targeted runtime tests and a hash-bound deterministic verification gate.
 

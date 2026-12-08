@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency deterministic verification gate for critic-refine v4.1.
+"""Zero-dependency deterministic verification gate for critic-refine v4.2.
 
 Supports two execution modes using Python 3.10+ stdlib only:
 1. Standalone CLI wrapper:
@@ -401,6 +401,21 @@ def _extract_fallback_targets_from_events(repo_root: Path, events: list[dict[str
                 if resolved:
                     return sorted(resolved)
     return []
+
+
+def _extract_all_recorded_hash_targets(repo_root: Path, events: list[dict[str, Any]]) -> list[str]:
+    """Collect all normalized repo-local target_hashes keys recorded across ledger events."""
+    root_resolved = repo_root.resolve()
+    seen: set[str] = set()
+    for ev in events:
+        recorded = ev.get("target_hashes")
+        if not isinstance(recorded, dict):
+            continue
+        for raw in recorded:
+            rel = normalize_rel_path(str(raw), root_resolved)
+            if rel and not _is_excluded_rel(rel):
+                seen.add(rel)
+    return sorted(seen)
 
 
 def _scan_shell_metachars(command: str) -> tuple[list[str] | None, str | None]:
@@ -1338,6 +1353,8 @@ def evaluate_ledger_events(
         "events_count": len(events),
         "runtime_events_count": len(runtime_indices),
         "static_events_count": len(static_indices),
+        "prior_runtime_failures": 0,
+        "same_hash_flake_detected": False,
         "latest_passing_event": None,
     }
 
@@ -1345,6 +1362,19 @@ def evaluate_ledger_events(
         last_pass_idx = passing_runtime_indices[-1]
         last_pass_ev = events[last_pass_idx]
         base_result["latest_passing_event"] = last_pass_ev
+
+        recorded_hashes = last_pass_ev.get("target_hashes")
+        prior_failures = [idx for idx in failed_runtime_indices if idx < last_pass_idx]
+        base_result["prior_runtime_failures"] = len(prior_failures)
+        base_result["same_hash_flake_detected"] = bool(
+            isinstance(recorded_hashes, dict)
+            and recorded_hashes
+            and any(
+                isinstance(events[idx].get("target_hashes"), dict)
+                and events[idx].get("target_hashes") == recorded_hashes
+                for idx in prior_failures
+            )
+        )
 
         # Check for any trailing accepted failing runtime check after the latest passing check.
         # Reserve STALE-PASS strictly for target_hash_changed_after_pass; a trailing runtime
@@ -1367,8 +1397,6 @@ def evaluate_ledger_events(
             base_result["reason"] = "trailing_runtime_failure_after_pass"
             return base_result
 
-        recorded_hashes = last_pass_ev.get("target_hashes")
-
         # Hard fail-closed invariant: NEVER grant VERIFIED (runtime) with empty target_hashes.
         if require_target_hashes:
             if not isinstance(recorded_hashes, dict) or not recorded_hashes:
@@ -1380,15 +1408,13 @@ def evaluate_ledger_events(
                 base_result["reason"] = "empty_target_hashes"
                 return base_result
 
-        # Check SHA-256 invariance for all required targets (or recorded targets) when hashes are available.
+        # Check SHA-256 invariance for the sorted union of recorded target_hashes keys
+        # and current required_targets when hashes are available. This catches post-pass
+        # file deletions and partial/full git reverts to HEAD.
         if current_target_hashes is not None:
-            targets_to_check = (
-                required_targets
-                if required_targets
-                else (sorted(recorded_hashes.keys()) if isinstance(recorded_hashes, dict) else [])
-            )
+            rec_map = recorded_hashes if isinstance(recorded_hashes, dict) else {}
+            targets_to_check = sorted(set(rec_map.keys()) | set(required_targets))
             if targets_to_check:
-                rec_map = recorded_hashes if isinstance(recorded_hashes, dict) else {}
                 stale_files = [
                     t
                     for t in targets_to_check
@@ -1419,13 +1445,15 @@ def evaluate_ledger_events(
         ]
         if not trailing_static_fail:
             stale_static: list[str] = []
-            if current_target_hashes is not None and required_targets:
+            if current_target_hashes is not None:
                 rec_hashes = last_static_ev.get("target_hashes") or {}
-                stale_static = [
-                    t
-                    for t in required_targets
-                    if t not in rec_hashes or rec_hashes.get(t) != current_target_hashes.get(t)
-                ]
+                static_targets_to_check = sorted(set(rec_hashes.keys()) | set(required_targets))
+                if static_targets_to_check:
+                    stale_static = [
+                        t
+                        for t in static_targets_to_check
+                        if t not in rec_hashes or rec_hashes.get(t) != current_target_hashes.get(t)
+                    ]
             if not stale_static:
                 base_result["verdict"] = STATIC_ONLY
                 base_result["reason"] = "static_analyzer_verified_only"
@@ -1751,7 +1779,9 @@ def verify_session(
     targets = resolved_targets
     if not targets and not explicit_targets:
         targets = _extract_fallback_targets_from_events(root, events)
-    current_hashes = compute_target_hashes(root, targets)
+    recorded_hash_targets = _extract_all_recorded_hash_targets(root, events)
+    hash_targets = sorted(set(targets) | set(recorded_hash_targets))
+    current_hashes = compute_target_hashes(root, hash_targets)
     modified_tests = detect_modified_test_files(root, resolved_targets)
 
     result = evaluate_ledger_events(
@@ -1936,6 +1966,8 @@ def handle_stop_payload(
         "modified_test_files": result["modified_test_files"],
         "stale_files": result["stale_files"],
         "required_targets": result["required_targets"],
+        "prior_runtime_failures": result["prior_runtime_failures"],
+        "same_hash_flake_detected": result["same_hash_flake_detected"],
     }
 
     if strict and claimed_verified and verdict != VERIFIED_RUNTIME:
@@ -1964,7 +1996,7 @@ def _read_stdin_json() -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="verification_gate.py",
-        description="Deterministic verification gate CLI and Claude Code hook for critic-refine v4.1.",
+        description="Deterministic verification gate CLI and Claude Code hook for critic-refine v4.2.",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -2060,6 +2092,17 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"STALE_FILES: {', '.join(result['stale_files'])}")
                 if result["modified_test_files"]:
                     print(f"MODIFIED_TEST_FILES: {', '.join(result['modified_test_files'])}")
+                if result["prior_runtime_failures"]:
+                    print(
+                        f"PRIOR_RUNTIME_FAILURES: {result['prior_runtime_failures']} "
+                        f"(same_hash_flake_detected={result['same_hash_flake_detected']})"
+                    )
+                if result["same_hash_flake_detected"]:
+                    print(
+                        "WARNING: same-hash flake detected (an earlier accepted runtime check failed "
+                        "on identical target_hashes before the latest pass).",
+                        file=sys.stderr,
+                    )
                 if args.strict and contract_violation:
                     print(
                         f"BLOCKED: claimed {claimed!r} does not match deterministic verdict {result['verdict']!r}",
