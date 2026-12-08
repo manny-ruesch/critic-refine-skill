@@ -1,8 +1,8 @@
-# Critic-Refine Skill (v4.1.1)
+# Critic-Refine Skill (v4.2.0)
 
-> **A hash-bound deterministic verification gate (`hooks/verification_gate.py`) + lean 37-line adversarial verification skill + zero-dependency multi-file canary benchmark (`benchmarks/`).** `critic-refine` v4.1.1 moves runtime verification enforcement out of prompt prose into fail-closed SHA-256 session telemetry (`VERIFIED (runtime)` | `STALE-PASS` | `FAILED (runtime)` | `STATIC-ONLY` | `UNVERIFIED`) for **Claude Code**, **Cursor**, **Hermes**, **OpenCode**, and standalone CI pipelines.
+> **A hash-bound deterministic verification gate (`hooks/verification_gate.py`) + lean 37-line adversarial verification skill + zero-dependency multi-file canary benchmark (`benchmarks/`).** `critic-refine` v4.2.0 moves runtime verification enforcement out of prompt prose into fail-closed SHA-256 session telemetry (`VERIFIED (runtime)` | `STALE-PASS` | `FAILED (runtime)` | `STATIC-ONLY` | `UNVERIFIED`) for **Claude Code**, **Cursor**, **Hermes**, **OpenCode**, and standalone CI pipelines.
 
-[![Version](https://img.shields.io/badge/version-4.1.1-amber.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.2.0-amber.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-stone.svg)](LICENSE)
 [![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Cursor%20%7C%20Hermes%20%7C%20OpenCode-bronze.svg)](SKILL.md)
 [![CI](https://github.com/manny-ruesch/critic-refine-skill/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
@@ -17,8 +17,8 @@
 
 Prompt prose alone cannot stop coding agents from claiming `VERIFIED (runtime)` after editing a file post-test or ignoring a trailing failure (`25.0%` false claims even with `SKILL.md` v4.0 in live runs). [`hooks/verification_gate.py`](hooks/verification_gate.py) enforces verification deterministically with Python 3.10+ stdlib only:
 
-- **5 Deterministic States:** `VERIFIED (runtime)` · `STALE-PASS` · `FAILED (runtime)` · `STATIC-ONLY` · `UNVERIFIED` — `FAILED (runtime)` covers any observed non-zero runtime test failure (including a trailing failure after an earlier pass, even on identical file hashes, while preserving prior passes in ledger history), `STALE-PASS` is strictly reserved for `target_hash_changed_after_pass` (post-test edits with no subsequent failure), and `UNVERIFIED` covers missing/invalid evidence.
-- **Fail-Closed SHA-256 Anti-Stale-Pass Binding (Git & Non-Git):** Hashes modified tracked files and untracked non-ignored files (`rb`, POSIX relative paths). Outside Git (or when no explicit `--targets` or modified files exist), automatically falls back to hashing all repo-local `covered_paths` (`sys.modules` in `record` mode; AST import closure in `post-tool-use` mode) and **never** grants `VERIFIED (runtime)` on empty `target_hashes` (fails closed to `UNVERIFIED` / `empty_target_hashes`). Editing even 1 byte after a green test downgrades the verdict to `STALE-PASS`.
+- **5 Deterministic States & Flake Visibility:** `VERIFIED (runtime)` · `STALE-PASS` · `FAILED (runtime)` · `STATIC-ONLY` · `UNVERIFIED` — `FAILED (runtime)` covers any observed non-zero runtime test failure (including a trailing failure after an earlier pass, even on identical file hashes, while preserving prior passes in ledger history), `STALE-PASS` is strictly reserved for `target_hash_changed_after_pass` (post-test edits, deletions, or reverts with no subsequent failure), and `UNVERIFIED` covers missing/invalid evidence. On flaky `PASS -> FAIL -> PASS` recovery against identical file hashes, `verify` recovers to `VERIFIED (runtime)` (exit `0`) while surfacing `prior_runtime_failures` and `same_hash_flake_detected` in JSON output and CLI summary/stderr warnings.
+- **Fail-Closed Union-Key SHA-256 Binding (Git & Non-Git):** Hashes modified tracked files and untracked non-ignored files (`rb`, POSIX relative paths). Outside Git (or when no explicit `--targets` or modified files exist), automatically falls back to hashing all repo-local `covered_paths` (`sys.modules` in `record` mode; AST import closure in `post-tool-use` mode) and **never** grants `VERIFIED (runtime)` on empty `target_hashes` (fails closed to `UNVERIFIED` / `empty_target_hashes`). During `verify`, checks the **sorted union** of `latest_passing_event["target_hashes"]` keys and current `required_targets` on disk, so editing 1 byte, deleting a tested file (`<missing>`), or running a partial/full `git checkout`/`git restore` back to `HEAD` after a green test downgrades the verdict to `STALE-PASS`.
 - **Anti-Bypass Command Parsing & Transitive Coverage:** Rejects shell-chaining tricks (`|| true`, `; true`, subshells, `echo "pytest ..."`), rejects `Ran 0 tests`, caps static tools (`py_compile`/`ruff`/`mypy`/`pyright`/`flake8`) at `STATIC-ONLY`, verifies transitive target coverage (Python AST import closure in Hook mode, live `sys.modules` bootstrap tracker in CLI `record` mode), isolates session ledgers in `.critic-refine/sessions/<session_id>.jsonl`, and flags modified test files.
 
 ### Quickstart A — Claude Code Hooks (`PostToolUse` + `Stop --strict`)
@@ -86,7 +86,7 @@ Pre-registered protocol: [`docs/V4_SPEC.md`](docs/V4_SPEC.md) · Full report & f
 
 ---
 
-## Lean 37-Line Skill (`SKILL.md` v4.1.1) & When to Use
+## Lean 37-Line Skill (`SKILL.md` v4.2.0) & When to Use
 
 [`SKILL.md`](SKILL.md) remains strictly concise (`37` lines, zero persona theater, zero `/100` scoring) and enforces four disciplines: **Codebase Grounding**, **Contract Preservation**, tool-first **Adversarial Verification (`Checked & Cleared`)**, and the 5-state **Strict Verification Evidence Gate** backed by `hooks/verification_gate.py`.
 

@@ -5,6 +5,27 @@ All notable changes to `critic-refine-skill` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.2.0] - 2026-12-08
+
+### Fixed
+- **Closed Post-Pass Git Revert & Deletion Bypass via Union-Key Hashing (`hooks/verification_gate.py`, `hooks/test_verification_gate.py`) — Community Feedback (Mike Dabydeen):**
+  - During `verify` and `evaluate_ledger_events`, target integrity is now checked over the **sorted union** of `latest_passing_event["target_hashes"].keys()` and current `required_targets`, hashing every union path against current disk state (`<missing>` for deleted files; raw-byte SHA-256 for existing/reverted files).
+  - Deleting a tested file on disk or reverting one or all tested files back to `HEAD` via `git checkout` / `git restore` (even when `git status --porcelain` becomes completely clean) can no longer drop files from hash verification and now deterministically yields **`STALE-PASS`** (`reason = "target_hash_changed_after_pass"`) with `hook stop --strict` blocking at exit code `2`.
+  - Preserved deterministic explicit `--targets` behavior and brand-new post-pass file `STALE-PASS` detection.
+
+### Added
+- **Flaky `PASS -> FAIL -> PASS` Same-Hash Recovery Telemetry (`hooks/verification_gate.py`, `hooks/test_verification_gate.py`, `README.md`) — Community Feedback (WAQAS AHMAD):**
+  - Added strictly additive fields to `evaluate_ledger_events` / `verify` (and `hook stop` JSON): `prior_runtime_failures` (count of accepted failing runtime executions before `latest_passing_event`) and `same_hash_flake_detected` (`True` iff at least one prior accepted failing runtime execution shared identical non-empty `target_hashes` with `latest_passing_event`).
+  - Confirmed `PASS (H1) -> FAIL (H1) -> PASS (H1)` preserves all `3` events in order in the append-only session JSONL ledger and recovers to `VERIFIED (runtime)` (exit code `0`) while surfacing the flake history in JSON output and human-readable CLI output/stderr warnings.
+- **4 Dedicated Regression Tests (`hooks/test_verification_gate.py`, `19/19` total):**
+  - `test_16_git_mode_post_pass_delete_is_stale_pass`
+  - `test_17_git_mode_post_pass_partial_revert_to_head_is_stale_pass`
+  - `test_18_git_mode_post_pass_full_revert_to_head_is_stale_pass`
+  - `test_19_same_hash_pass_fail_pass_recovers_verified_with_flake_history`
+
+### Changed
+- Bumped `SKILL.md` to `v4.2.0` (`37/40` lines), updated `scripts/validate_skill.py` (`EXPECTED_VERSION = "4.2.0"`), regenerated Claude Code and Cursor adapters with zero drift, and documented union-key hashing and flake telemetry in `README.md`.
+
 ## [4.1.1] - 2026-12-08
 
 ### Changed

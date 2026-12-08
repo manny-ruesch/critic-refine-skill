@@ -5,7 +5,7 @@ argument-hint: "[mode:security|performance|low-latency|cost] [deep] <task or fil
 
 <!-- GENERATED FILE - DO NOT EDIT DIRECTLY. Source: SKILL.md | Generator: scripts/build_adapters.py -->
 
-# Critic-Refine (Claude Code Command — v4.1.1)
+# Critic-Refine (Claude Code Command — v4.2.0)
 
 ## Install Paths & Claude Code Routing
 - **Primary Native Skill Path:** Install canonical `SKILL.md` at `.claude/skills/critic-refine/SKILL.md` for native Claude Code Skill discovery.
